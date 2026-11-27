@@ -146,11 +146,18 @@ struct RadioEntry: Codable, Identifiable {
       if !options.isEmpty { picks = options; section = "More from KEXP" }
     }
     let candidates = Array(options.prefix(showCursor == nil ? 5 : 12))
+    var searchError: SpotifySearchError?
     for var pick in candidates + (showCursor == nil ? RadioArchive.archiveShelf : []) {
       guard key == session, radioActive, !Task.isCancelled else { return }
-      guard !dislikes.contains(track.uri + "|" + pick.id),
-        let uri = try? await resolve(pick), uri != track.uri, !radioRecent.contains(uri)
-      else { continue }
+      guard !dislikes.contains(track.uri + "|" + pick.id) else { continue }
+      let uri: String
+      do {
+        uri = try await resolve(pick)
+      } catch {
+        if let failure = error as? SpotifySearchError { searchError = failure }
+        continue
+      }
+      guard uri != track.uri, !radioRecent.contains(uri) else { continue }
       guard key == session, current?.uri == track.uri else { return }
       pick.uri = uri
       pending = pick
@@ -161,7 +168,8 @@ struct RadioEntry: Codable, Identifiable {
     }
     guard key == session else { return }
     stopRadio()
-    message = showCursor != nil ? "No playable tracks left in this broadcast." : "No playable radio pick found. Choose a track to restart."
+    message = searchError?.localizedDescription ?? (showCursor != nil
+      ? "No playable tracks left in this broadcast." : "No playable radio pick found. Choose a track to restart.")
   }
   private func submitIfDue(_ now: RadioSnapshot) async {
     guard radioActive, now.playing, !submitted, let pick = pending, let uri = pick.uri,

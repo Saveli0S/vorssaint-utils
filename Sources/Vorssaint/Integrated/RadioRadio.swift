@@ -135,12 +135,15 @@ enum RadioArchive {
   }
 
   static func wfmuTracks(in page: String, broadcast: String, url: URL) -> [RadioPick] {
-    let pattern = #"drop_[0-9]+_summary_html">\s*&quot;(.*?)&quot; by &quot;(.*?)&quot;\s*</span>"#
+    // The hidden comment summaries truncate longer labels. Read the two visible
+    // playlist cells instead, keeping each match within its row.
+    let pattern = #"<tr\b[^>]*\bid="drop_[0-9]+"[^>]*>\s*<td\b[^>]*\bcol_artist\b[^>]*>(?:(?!</td>).)*?<font\b[^>]*>([^<]*)</font>[^<]*</td>\s*<td\b[^>]*\bcol_song_title\b[^>]*>(?:(?!</td>).)*?<font\b[^>]*>([^<]*)</font>"#
     let expression = try! NSRegularExpression(pattern:pattern,options:.dotMatchesLineSeparators)
     return expression.matches(in:page,range:NSRange(page.startIndex...,in:page)).compactMap { match in
-      guard let titleRange = Range(match.range(at:1),in:page), let artistRange = Range(match.range(at:2),in:page) else { return nil }
+      guard let artistRange = Range(match.range(at:1),in:page), let titleRange = Range(match.range(at:2),in:page) else { return nil }
       let title = cleanWFMUName(String(page[titleRange]))
       let artist = cleanWFMUName(String(page[artistRange]))
+      guard !title.isEmpty, !artist.isEmpty else { return nil }
       let key = radioNormalized(artist) + "|" + radioNormalized(title)
       return RadioPick(artist:artist,title:title,broadcast:broadcast,
                        uri:archiveShelf.first { $0.id == key }?.uri,broadcastURL:url)
@@ -208,6 +211,20 @@ enum RadioArchive {
     }
   }
 }
+
+struct SpotifySearchError: LocalizedError {
+  let status: Int
+
+  var errorDescription: String? {
+    switch status {
+    case 401: return "Spotify rejected the search authorization (HTTP 401). Reconnect in Radio After Settings."
+    case 403: return "Spotify denied catalog search (HTTP 403). Check Web API access in the Spotify Developer Dashboard."
+    case 429: return "Spotify is limiting catalog searches (HTTP 429). Try again later."
+    default: return "Spotify catalog search failed (HTTP \(status)). Try again."
+    }
+  }
+}
+
 enum RadioCatalog {
   static let service = "RadioAfter.SpotifyCatalog"
   static var stored: Data? {
@@ -255,33 +272,19 @@ enum RadioCatalog {
         return "spotify:track:" + id
       }
     }
-    let token: String
-    if await SpotifyAccount.shared.connected { token = try await SpotifyAccount.shared.token() }
-    else { token = try await catalogToken() }
-    var req: URLRequest
-    var components = URLComponents(string: "https://api.spotify.com/v1/search")!
-    components.queryItems = [
-      URLQueryItem(name: "q", value: p.artist + " " + p.title),
-      URLQueryItem(name: "type", value: "track"), URLQueryItem(name: "limit", value: "10"),
-    ]
-    req = URLRequest(url: components.url!)
-    req.timeoutInterval = 12
-    req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
     struct Artist: Decodable { let name: String }
     struct Track: Decodable {
       let name, uri: String
       let artists: [Artist]
+      let is_playable: Bool?
     }
     struct Items: Decodable { let items: [Track] }
     struct Reply: Decodable { let tracks: Items }
-    let (body, http) = try await URLSession.shared.data(for: req)
-    guard (http as? HTTPURLResponse)?.statusCode == 200 else {
-      throw RadioError("Spotify search is temporarily unavailable.")
-    }
+    let body = try await search(p)
     let tracks = try JSONDecoder().decode(Reply.self, from: body).tracks.items
     guard
       let hit = tracks.first(where: {
-        radioNormalized($0.name) == radioNormalized(p.title)
+        $0.is_playable != false && radioNormalized($0.name) == radioNormalized(p.title)
           && $0.artists.contains { radioNormalized($0.name) == radioNormalized(p.artist) }
       })
     else {
@@ -289,6 +292,41 @@ enum RadioCatalog {
     }
     return hit.uri
   }
+
+  private static func search(_ pick: RadioPick) async throws -> Data {
+    var components = URLComponents(string: "https://api.spotify.com/v1/search")!
+    components.queryItems = [
+      URLQueryItem(name: "q", value: "track:\(pick.title) artist:\(pick.artist)"),
+      URLQueryItem(name: "type", value: "track"), URLQueryItem(name: "limit", value: "10"),
+    ]
+    components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    var request = URLRequest(url: components.url!, timeoutInterval: 12)
+    let account = await SpotifyAccount.shared
+    let connected = await account.connected
+    var accessToken = try await (connected ? account.token() : catalogToken())
+    var canRetry = true
+    while true {
+      request.setValue("Bearer " + accessToken, forHTTPHeaderField: "Authorization")
+      let (body, response) = try await URLSession.shared.data(for: request)
+      guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+      let status = http.statusCode
+      if status == 200 { return body }
+      guard canRetry else { throw SpotifySearchError(status: status) }
+      canRetry = false
+      let retryAfter = Int(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 1
+      switch status {
+      case 401 where connected:
+        accessToken = try await account.token(replacing: accessToken)
+      case 429 where (0...5).contains(retryAfter):
+        try await Task.sleep(for: .seconds(retryAfter))
+      case 500, 502, 503, 504:
+        try await Task.sleep(for: .seconds(1))
+      default:
+        throw SpotifySearchError(status: status)
+      }
+    }
+  }
+
   private static func catalogToken() async throws -> String {
     guard let credentials = stored else {
       throw RadioError(

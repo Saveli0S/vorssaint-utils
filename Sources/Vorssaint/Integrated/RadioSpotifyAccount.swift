@@ -132,6 +132,10 @@ import Security
     }
     renewal=task; defer {renewal=nil}; return try await task.value
   }
+  func token(replacing rejected: String) async throws -> String {
+    if access == rejected { expiry = .distantPast }
+    return try await token()
+  }
   private func request(path:String,method:String,items:[URLQueryItem]=[],body:Data?=nil) async throws -> Data {
     var c=URLComponents(string:"https://api.spotify.com/v1/"+path)!
     if !items.isEmpty {c.queryItems=items}
