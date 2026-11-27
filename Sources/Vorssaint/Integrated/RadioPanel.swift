@@ -6,6 +6,9 @@ struct RadioEntry: Codable, Identifiable {
   let id: UUID
   let pick: RadioPick
   let after: String
+  var previousArtist: String? = nil
+  var journey: UUID? = nil
+  var playedAt: Date? = nil
 }
 
 @MainActor final class RadioModel: ObservableObject {
@@ -44,6 +47,9 @@ struct RadioEntry: Codable, Identifiable {
   @Published private(set) var radioActive = false
   @Published private(set) var entries: [RadioEntry]
   @Published var queueLabel = ""
+  @Published private(set) var showCursor: RadioPick?
+  private var journey = UUID()
+  private let continueBroadcast: (RadioPick) async throws -> [RadioPick]
   @Published var liking = false
   private let defaults: UserDefaults
   private let authorized: @MainActor () -> Bool
@@ -68,7 +74,8 @@ struct RadioEntry: Codable, Identifiable {
     enqueue: @escaping @MainActor (String,String) async throws -> Void = { try await SpotifyAccount.shared.enqueue($0,device:$1) },
     saveLike: @escaping @MainActor (String) async throws -> Void = { try await SpotifyAccount.shared.like($0) },
     search: @escaping (RadioSnapshot) async throws -> [RadioPick] = RadioArchive.search,
-    recent: @escaping (Int) async throws -> [RadioPick] = { try await RadioArchive.recent(offset:$0) }
+    recent: @escaping (Int) async throws -> [RadioPick] = { try await RadioArchive.recent(offset:$0) },
+    continueBroadcast: @escaping (RadioPick) async throws -> [RadioPick] = RadioArchive.continuation
   ) {
     self.dislikes = Set(defaults.stringArray(forKey:"dislikes") ?? [])
     self.defaults = defaults
@@ -80,6 +87,7 @@ struct RadioEntry: Codable, Identifiable {
     self.saveLike = saveLike
     self.search = search
     self.recent = recent
+    self.continueBroadcast = continueBroadcast
     self.player = player
     self.resolve = resolve
   }
@@ -111,7 +119,8 @@ struct RadioEntry: Codable, Identifiable {
     queueLabel = ""
   }
   func record(_ pick: RadioPick, after previous: RadioSnapshot) {
-    entries.insert(RadioEntry(id:UUID(),pick:pick,after:previous.title),at:0)
+    entries.insert(RadioEntry(id:UUID(),pick:pick,after:previous.title,
+                             previousArtist:previous.artist,journey:journey,playedAt:Date()),at:0)
     entries = Array(entries.prefix(100))
     if let data = try? JSONEncoder().encode(entries) { defaults.set(data,forKey:"radioHistory") }
   }
@@ -130,13 +139,14 @@ struct RadioEntry: Codable, Identifiable {
   private func prepareRadio(_ track: RadioSnapshot, candidates: [RadioPick]) async {
     let key = session
     var options = candidates
-    if options.isEmpty {
+    if options.isEmpty, showCursor == nil {
       options = (try? await recent(recentOffset)) ?? []
       guard key == session else { return }
       recentOffset += 12
       if !options.isEmpty { picks = options; section = "More from KEXP" }
     }
-    for var pick in Array(options.prefix(5)) + RadioArchive.archiveShelf {
+    let candidates = Array(options.prefix(showCursor == nil ? 5 : 12))
+    for var pick in candidates + (showCursor == nil ? RadioArchive.archiveShelf : []) {
       guard key == session, radioActive, !Task.isCancelled else { return }
       guard !dislikes.contains(track.uri + "|" + pick.id),
         let uri = try? await resolve(pick), uri != track.uri, !radioRecent.contains(uri)
@@ -151,7 +161,7 @@ struct RadioEntry: Codable, Identifiable {
     }
     guard key == session else { return }
     stopRadio()
-    message = "No playable radio pick found. Choose a track to restart."
+    message = showCursor != nil ? "No playable tracks left in this broadcast." : "No playable radio pick found. Choose a track to restart."
   }
   private func submitIfDue(_ now: RadioSnapshot) async {
     guard radioActive, now.playing, !submitted, let pick = pending, let uri = pick.uri,
@@ -169,7 +179,7 @@ struct RadioEntry: Codable, Identifiable {
       message = error.localizedDescription
     }
   }
-  private func advance(_ pick: RadioPick, from old: RadioSnapshot, to now: RadioSnapshot, start: Bool, replacing: Bool = false) {
+  private func advance(_ pick: RadioPick, from old: RadioSnapshot, to now: RadioSnapshot, start: Bool, replacing: Bool = false, followsShow: Bool = false) {
     if !replacing {
       history.append(old)
       previousMenus.append(PreviousMenu(
@@ -179,6 +189,7 @@ struct RadioEntry: Codable, Identifiable {
       ))
     }
     activePick = pick
+    showCursor = followsShow ? pick : nil
     record(pick,after:old)
     if start { radioRecent = [old.uri] }
     radioRecent = Array((radioRecent + [now.uri]).suffix(12))
@@ -198,9 +209,15 @@ struct RadioEntry: Codable, Identifiable {
       history = []
       previousMenus = []
       activePick = nil
+      showCursor = nil
+      journey = UUID()
     }
     manual = nil
     tried = []
+    if let showCursor {
+      loadBroadcastContinuation(from:showCursor, track:snapshot, token:token)
+      return
+    }
     section = "What played next?"
     let local = RadioArchive.local(snapshot)
     picks = local
@@ -226,12 +243,75 @@ struct RadioEntry: Codable, Identifiable {
       }
     }
   }
+  private func loadBroadcastContinuation(from pick: RadioPick, track: RadioSnapshot, token: UUID) {
+    section = "Next in this broadcast"
+    picks = []
+    loading = true
+    message = ""
+    request = Task {
+      do {
+        let more = try await continueBroadcast(pick)
+        guard generation == token else { return }
+        var seen: Set<String> = [pick.id]
+        picks = more.filter { seen.insert($0.id).inserted }
+        loading = false
+        if choices.isEmpty {
+          stopRadio()
+          message = "You reached the end of this broadcast. Browse other broadcasts to continue."
+        } else if radioActive {
+          let candidates = choices
+          plan = Task { await prepareRadio(track,candidates:candidates) }
+        }
+      } catch {
+        guard generation == token else { return }
+        stopRadio()
+        loading = false
+        message = error.localizedDescription
+      }
+    }
+  }
+
+  func leaveBroadcast() {
+    guard let current, !busy else { return }
+    showCursor = nil
+    stopRadio()
+    discover(current, keepHistory:true)
+  }
+
+  var canFollowCurrentBroadcast: Bool { activePick?.canFollowBroadcast == true }
+
+  func followCurrentBroadcast() {
+    guard !busy, let current, let activePick, activePick.canFollowBroadcast else { return }
+    guard !submitted else { message = "A track is already queued in Spotify. Try again after it starts."; return }
+    showCursor = activePick
+    stopRadio()
+    radioActive = continuous && authorized()
+    discover(current,keepHistory:true)
+  }
+
+  func startFromHistory(_ entry: RadioEntry) async {
+    guard !busy, let current, let uri = entry.pick.uri else { return }
+    transportRevision += 1
+    busy = true
+    defer { busy = false }
+    do {
+      var track = current
+      if current.uri != uri {
+        let before = try await player(["play",current.uri,uri,entry.pick.title,entry.pick.artist])
+        track = RadioSnapshot(title:entry.pick.title,artist:entry.pick.artist,uri:before.startedURI ?? uri,position:0,playing:true)
+      }
+      stopRadio()
+      discover(track)
+    } catch { message = error.localizedDescription }
+  }
+
   func showShelf() {
     section = "From other WFMU shows"
     picks = RadioArchive.archiveShelf.filter { $0.uri != current?.uri }
   }
   func anotherBroadcast() {
     guard !busy, !loading else { return }
+    if showCursor != nil { leaveBroadcast() }
     request?.cancel()
     generation = UUID()
     let token = generation
@@ -263,6 +343,7 @@ struct RadioEntry: Codable, Identifiable {
   func lookup(_ title: String) {
     let term = title.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !term.isEmpty, !busy else { return }
+    if showCursor != nil { leaveBroadcast() }
     request?.cancel()
     generation = UUID()
     let token = generation
@@ -298,9 +379,9 @@ struct RadioEntry: Codable, Identifiable {
           radioNormalized($0) == radioNormalized(pending.pick.artist)
         })
       {
-        advance(pending.pick, from:pending.previous, to:now, start:true)
+        advance(pending.pick, from:pending.previous, to:now, start:true, followsShow:showCursor != nil)
       } else if let old = current, old.uri != now.uri, radioActive, submitted, let pick = pending, pick.uri == now.uri {
-        advance(pick,from:old,to:now,start:false)
+        advance(pick,from:old,to:now,start:false,followsShow:showCursor != nil)
       } else if current?.uri != now.uri {
         stopRadio()
         discover(now)
@@ -313,6 +394,7 @@ struct RadioEntry: Codable, Identifiable {
     } catch {
       guard !busy, generation == token, revision == transportRevision else { return }
       stopRadio()
+      showCursor = nil
       if current != nil {
         generation = UUID()
         request?.cancel()
@@ -335,16 +417,16 @@ struct RadioEntry: Codable, Identifiable {
       message = ""
     } catch { message = error.localizedDescription }
   }
-  private func startPlayback(_ pick: RadioPick, uri: String, from old: RadioSnapshot, replacingFor seed: RadioSnapshot? = nil) async throws {
+  private func startPlayback(_ pick: RadioPick, uri: String, from old: RadioSnapshot, replacingFor seed: RadioSnapshot? = nil, followsShow: Bool = false) async throws {
     let previous = try await player(["play", old.uri, uri, pick.title, pick.artist])
     let actualURI = previous.startedURI ?? uri
     var played = pick
     played.uri = actualURI
     let now = RadioSnapshot(title: pick.title, artist: pick.artist, uri: actualURI, position: 0, playing: true)
-    advance(played, from: seed ?? previous, to: now, start: true, replacing: seed != nil)
+    advance(played, from: seed ?? previous, to: now, start: true, replacing: seed != nil, followsShow:followsShow)
   }
 
-  func play(_ pick: RadioPick) async {
+  func play(_ pick: RadioPick, follow: Bool = false) async {
     guard !busy, let old = current else { return }
     transportRevision += 1
     busy = true
@@ -352,12 +434,12 @@ struct RadioEntry: Codable, Identifiable {
     defer { busy = false }
     do {
       let uri = try await resolve(pick)
-      try await startPlayback(pick, uri: uri, from: old)
+      try await startPlayback(pick, uri: uri, from: old, followsShow:follow || showCursor != nil)
     } catch { message = error.localizedDescription }
   }
 
   func next() async {
-    guard !busy, let old = current else { return }
+    guard !busy, !(showCursor != nil && loading), let old = current else { return }
     busy = true
     transportRevision += 1
     message = "Finding a playable track…"
@@ -365,7 +447,7 @@ struct RadioEntry: Codable, Identifiable {
 
     let visible = choices
     let recent = history.suffix(12).map { radioNormalized($0.artist) + "|" + radioNormalized($0.title) }
-    let pool = visible + RadioArchive.archiveShelf
+    let pool = visible + (showCursor == nil ? RadioArchive.archiveShelf : [])
     // Keep archive order among fresh tracks. Revisit the least recent first once exhausted.
     let ranked = pool.enumerated().sorted { first, second in
       let a = recent.lastIndex(of:first.element.id) ?? -1
@@ -373,13 +455,15 @@ struct RadioEntry: Codable, Identifiable {
       return a == b ? first.offset < second.offset : a < b
     }.map(\.element)
     let prepared = pending.map { [$0] } ?? []
-    guard let pick = await playable(prepared + ranked, seed:old, current:old, skipping:tried, lookupLimit:3),
+    let followsShow = showCursor != nil
+    let candidates = prepared + (followsShow ? visible : ranked)
+    guard let pick = await playable(candidates, seed:old, current:old, skipping:tried, lookupLimit:followsShow ? 12 : 3),
       let uri = pick.uri else {
-      message = "No playable picks here. Try another broadcast."
+      message = followsShow ? "No playable tracks left in this broadcast." : "No playable picks here. Try another broadcast."
       return
     }
     do {
-      try await startPlayback(pick, uri:uri, from:old)
+      try await startPlayback(pick, uri:uri, from:old, followsShow:followsShow)
       if !visible.contains(where: { $0.id == pick.id }) {
         message = "Playing " + pick.title + " from " + pick.broadcast + "."
       }
@@ -462,6 +546,7 @@ struct RadioEntry: Codable, Identifiable {
       ])
       history.removeLast()
       stopRadio()
+      showCursor = nil
       discover(target, keepHistory:true)
       activePick = previousMenus.popLast()?.activePick
       manual = nil
@@ -525,18 +610,40 @@ struct RadioView: View {
           }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(tile,in:RoundedRectangle(cornerRadius:14))
         }
       } else if showHistory {
-        Text("Listening history").font(.headline)
+        Text("Listening journey").font(.headline)
         ScrollView {
           if model.entries.isEmpty { Text("Tracks you play through Radio After appear here.").foregroundStyle(.secondary) }
-          ForEach(model.entries) { entry in
-            HStack {
-              VStack(alignment:.leading) {
-                Text(entry.pick.title).bold()
-                Text(entry.pick.artist + " · After " + entry.after).font(.caption).foregroundStyle(.secondary)
+          let groups = Dictionary(grouping:model.entries) { $0.journey?.uuidString ?? "earlier" }
+          let order = model.entries.map { $0.journey?.uuidString ?? "earlier" }
+          let journeys = order.enumerated().filter { offset, key in order.firstIndex(of:key) == offset }.map(\.element)
+          ForEach(journeys,id:\.self) { id in
+            VStack(alignment:.leading,spacing:5) {
+              if let date = groups[id]?.first?.playedAt {
+                Text(date.formatted(date:.abbreviated,time:.shortened)).font(.caption).foregroundStyle(.secondary)
+              } else {
+                Text("Earlier listening").font(.caption).foregroundStyle(.secondary)
               }
-              Spacer()
-              if let url = entry.pick.broadcastURL { icon("antenna.radiowaves.left.and.right","Open broadcast") { NSWorkspace.shared.open(url) } }
-            }.padding(9).background(tile,in:RoundedRectangle(cornerRadius:10))
+              ForEach(Array((groups[id] ?? []).reversed())) { entry in
+                HStack(spacing:5) {
+                  VStack(alignment:.leading,spacing:3) {
+                    Text(entry.after + " → " + entry.pick.title).font(.callout.bold())
+                    let artists = [entry.previousArtist, entry.pick.artist].compactMap { $0 }
+                    Text(artists.joined(separator:" → ") + " · " + entry.pick.broadcast)
+                      .font(.caption).foregroundStyle(.secondary)
+                  }
+                  Spacer()
+                  icon("play.circle","Start a new radio journey from " + entry.pick.title) {
+                    Task { await model.startFromHistory(entry); showHistory = false }
+                  }.disabled(model.busy || entry.pick.uri == nil)
+                  icon("heart","Save " + entry.pick.title + " to Liked Songs") {
+                    Task { await model.like(uri:entry.pick.uri,pick:entry.pick) }
+                  }.disabled(model.liking)
+                  if let url = entry.pick.broadcastURL {
+                    icon("antenna.radiowaves.left.and.right","Open broadcast") { NSWorkspace.shared.open(url) }
+                  }
+                }.padding(8).background(tile,in:RoundedRectangle(cornerRadius:10))
+              }
+            }.padding(.bottom,8)
           }
         }
       } else {
@@ -588,6 +695,12 @@ struct RadioView: View {
               ? "After “" + (model.anchor?.title ?? "") + "”" : model.section
           ).font(.headline).lineLimit(1)
           Spacer()
+          if let show = model.showCursor {
+            Button("Leave broadcast") { model.leaveBroadcast() }.help(show.broadcast)
+          } else if model.canFollowCurrentBroadcast {
+            Button("Keep this show going") { model.followCurrentBroadcast() }
+              .disabled(model.busy)
+          }
           if model.current != nil {
             icon("antenna.radiowaves.left.and.right", "More from KEXP") {
               model.anotherBroadcast()
@@ -613,6 +726,12 @@ struct RadioView: View {
                     Spacer()
                   }.padding(9).contentShape(Rectangle())
                 }.buttonStyle(.plain).disabled(model.busy || model.current == nil)
+                .contextMenu {
+                  if pick.canFollowBroadcast {
+                    Button("Play and follow this broadcast") { Task { await model.play(pick,follow:true) } }
+                      .disabled(model.busy || model.current == nil)
+                  }
+                }
                 if let url = pick.broadcastURL { icon("antenna.radiowaves.left.and.right","Open broadcast") { NSWorkspace.shared.open(url) } }
                 icon("heart","Save to Liked Songs") { Task { await model.like(uri:pick.uri,pick:pick) } }.disabled(model.liking)
                 icon("magnifyingglass", "Find in Spotify") {
@@ -645,7 +764,7 @@ struct RadioView: View {
               Task { await model.next() }
             } label: {
               Label("Next", systemImage: "forward.end.fill")
-            }.buttonStyle(.borderedProminent).tint(accent).disabled(model.busy)
+            }.buttonStyle(.borderedProminent).tint(accent).disabled(model.busy || (model.showCursor != nil && model.loading))
           } else {
             Button("Refresh") { Task { await model.sync(force: true) } }.disabled(model.busy)
           }

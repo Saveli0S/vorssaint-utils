@@ -49,7 +49,7 @@ struct IntegratedRadioPage: View {
 }
 
 struct IntegratedServersPage: View {
-    @StateObject private var model = ServerModel()
+    @ObservedObject private var model = ServerModel.shared
 
     var body: some View {
         ServersView(model: model)

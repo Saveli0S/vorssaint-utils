@@ -330,7 +330,8 @@ def launch(state, project, branch, cmd, raw_port="", expected_branch=None):
     logs = HOME/"Logs"
     logs.mkdir(exist_ok=True)
     log = logs/(ident+".log")
-    run = dict(id=ident,project=root,path=str(path),branch=branch,port=port,log=str(log))
+    run = dict(id=ident,project=root,path=str(path),branch=branch,port=port,log=str(log),
+               scheme="https" if dc else "http")
     with log.open("wb") as f:
         child = subprocess.Popen(["/bin/zsh","-c",script],cwd=path,env=env,start_new_session=True,
                                  stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT)
@@ -342,6 +343,7 @@ def launch(state, project, branch, cmd, raw_port="", expected_branch=None):
         state["runs"] = [r for r in state["runs"] if r["path"]!=str(path) or r["id"] in {v["id"] for v in rows if v["status"]!="Exited"}]+[run]
         project["command"] = cmd
         persist(state)
+        return ident
     except Exception:
         if child.poll() is None:
             os.killpg(child.pid,signal.SIGTERM)
@@ -375,12 +377,49 @@ def stop(state, ident):
     raise ValueError("The process is still stopping. Check its status or log.")
 
 
+def compare(state, project, selected, command, selected_port, main_port):
+    root = project["path"]
+    if not selected or selected == "HEAD":
+        raise ValueError("Choose a named branch to compare.")
+    refs = git(root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes").splitlines()
+    if "refs/heads/main" in refs:
+        main = "main"
+    elif "refs/remotes/origin/main" in refs:
+        main = "origin/main"
+    else:
+        raise ValueError("main was not found. Fetch it in Git and try again.")
+
+    paths = [checkout(root, ref) for ref in (selected, main)]
+    if paths[0] == paths[1]:
+        raise ValueError("Choose a branch other than main.")
+    created, comparison = [], []
+    try:
+        for path, raw_port in zip(paths, (selected_port, main_port)):
+            rows = inventory(state)
+            running = next((row for row in rows if row["path"] == str(path)
+                            and row["status"] != "Exited"), None)
+            if running:
+                comparison.append(running["id"])
+            else:
+                branch = branch_at(path)
+                ident = launch(state, project, branch, command, raw_port, branch)
+                created.append(ident)
+                comparison.append(ident)
+    except Exception:
+        for ident in reversed(created):
+            with contextlib.suppress(ValueError, OSError):
+                stop(state, ident)
+        raise
+    return comparison
+
+
 def handle(action, args):
     HOME.mkdir(parents=True,exist_ok=True,mode=0o700)
     with (HOME/"lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         state = json.loads(STATE.read_text()) if STATE.exists() else {"projects":[],"runs":[]}
         projects = state["projects"]
+        comparison = None
         if action=="add":
             root = git(args[0],"rev-parse","--show-toplevel")
             if not any(p["path"]==root for p in projects):
@@ -395,11 +434,14 @@ def handle(action, args):
             short_names = {name.partition("/")[2] for name in remote}
             aliases = {name:name.partition("/")[2] for name in remote if name not in local and name not in short_names}
             return {"current":branch_at(root),"branches":list(dict.fromkeys(ref.split("/",2)[2] for ref in names))[:80],"aliases":aliases}
-        elif action=="start":
+        elif action in {"start", "compare"}:
             project = next((p for p in projects if p["path"]==str(Path(args[0]).resolve())),None)
             if not project:
                 raise ValueError("Add this project first.")
-            launch(state,project,args[1].strip(),args[2],*args[3:5])
+            if action == "compare":
+                comparison = compare(state, project, args[1], args[2], args[3], args[4])
+            else:
+                launch(state,project,args[1].strip(),args[2],*args[3:5])
         elif action=="stop":
             stop(state,args[0])
         elif action=="dismiss":
@@ -409,6 +451,11 @@ def handle(action, args):
         elif action!="list":
             raise ValueError("Unknown action.")
         result = {"projects":projects,"servers":inventory(state)}
+        if comparison is not None:
+            result["comparison"] = comparison
+        if action == "list" and len(args) > 1:
+            port = parse_port(args[1])
+            result["pinnedPortBusy"] = not available(port, set()) if port is not None else False
         if action=="list" and args and any(p["path"]==args[0] for p in projects):
             result["currentBranch"] = branch_at(args[0])
         return result

@@ -12,12 +12,27 @@ struct DevServer: Decodable, Identifiable {
   let pid: Int
   let ports: [Int]
   let managed: Bool
+  let scheme: String?
+
+  func browserURL(route: String = "/") -> URL? {
+    guard status == "Running",
+          let listener = port.flatMap({ ports.contains($0) ? $0 : nil }) ?? (ports.count == 1 ? ports.first : nil),
+          route.hasPrefix("/"), !route.hasPrefix("//"),
+          var url = URLComponents(string: route), url.host == nil, url.scheme == nil
+    else { return nil }
+    url.scheme = scheme == "https" ? "https" : "http"
+    url.host = "localhost"
+    url.port = listener
+    return url.url
+  }
   var name: String { URL(fileURLWithPath:project).lastPathComponent }
 }
 struct DevServerInventory: Decodable {
   let projects: [DevServerProject]
   let servers: [DevServer]
   var currentBranch: String? = nil
+  var comparison: [String]? = nil
+  var pinnedPortBusy: Bool? = nil
 }
 struct DevServerBranches: Decodable { let current: String; let branches: [String]; let aliases: [String:String] }
 
@@ -43,7 +58,124 @@ enum DevServerBackend {
   }
 }
 
+struct DevServerPin: Codable, Equatable {
+  let project: String
+  let branch: String
+  var name: String { URL(fileURLWithPath:project).lastPathComponent }
+}
+
 @MainActor final class ServerModel: ObservableObject {
+  static let shared = ServerModel()
+  nonisolated static let activityChanged = Notification.Name("notchDeskDevServerActivityChanged")
+  @Published private(set) var pin: DevServerPin? = ServerModel.preferences.data(forKey:"islandServerPin")
+    .flatMap { try? JSONDecoder().decode(DevServerPin.self, from:$0) }
+  @Published private(set) var pinStatus = "Stopped"
+  @Published var comparisonRoute = "/"
+  @Published private(set) var comparisonIDs: [String] = []
+  private var comparisonTask: Task<Void,Never>?
+  private var pinTask: Task<Void,Never>?
+
+  var pinnedServer: DevServer? {
+    guard let pin else { return nil }
+    let rows = inventory.servers.filter { $0.project == pin.project && $0.branch == pin.branch }
+    return rows.first(where: { $0.status != "Exited" }) ?? rows.first
+  }
+
+  func selectPin(project: String, branch: String) {
+    let candidate = DevServerPin(project:project, branch:branch)
+    pin = pin == candidate ? nil : candidate
+    Self.preferences.set(pin.flatMap { try? JSONEncoder().encode($0) }, forKey:"islandServerPin")
+    pinStatus = pinnedServer?.status == "Running" ? "Ready" : "Stopped"
+    NotificationCenter.default.post(name:Self.activityChanged,object:nil)
+    monitorPin()
+  }
+
+  func monitorPin() {
+    if pin == nil { pinTask?.cancel(); pinTask = nil; return }
+    guard pinTask == nil else { return }
+    pinTask = Task {
+      while !Task.isCancelled {
+        await refresh()
+        try? await Task.sleep(for:.seconds(4))
+      }
+    }
+  }
+
+  private func updatePin(portBusy: Bool) {
+    guard pin != nil else { return }
+    let next: String
+    switch pinnedServer?.status {
+    case "Running": next = "Ready"
+    case "Starting": next = "Starting"
+    default: next = portBusy ? "Port busy" : "Stopped"
+    }
+    if pinStatus != next {
+      pinStatus = next
+      NotificationCenter.default.post(name:Self.activityChanged,object:nil)
+    }
+  }
+
+  func activatePin() {
+    if let url = pinnedServer?.browserURL() {
+      NSWorkspace.shared.open(url)
+    } else if let server = pinnedServer, !server.log.isEmpty {
+      NSWorkspace.shared.open(URL(fileURLWithPath:server.log))
+    } else {
+      NotchService.shared.open(.devServers)
+    }
+  }
+
+  var comparisonServers: [DevServer] {
+    comparisonIDs.compactMap { id in inventory.servers.first { $0.id == id } }
+  }
+
+  private func comparisonURLs(_ route: String) -> [URL]? {
+    let urls = comparisonServers.compactMap { $0.browserURL(route:route) }
+    return urls.count == 2 && urls[0].port != urls[1].port ? urls : nil
+  }
+
+  func compare(_ project: DevServerProject) async {
+    guard !working, !selectedBranch.isEmpty else { return }
+    let route = comparisonRoute.trimmingCharacters(in:.whitespacesAndNewlines)
+    guard route.hasPrefix("/"), !route.hasPrefix("//"),
+          let parts = URLComponents(string:route), parts.host == nil, parts.scheme == nil else {
+      message = "Enter a route starting with /."
+      return
+    }
+    let ref = branch.trimmingCharacters(in:.whitespacesAndNewlines)
+    let selected = ref.isEmpty ? current : ref
+    let args = ["compare",project.path,selected,command,branchPorts[selectedBranch] ?? "",branchPorts["main"] ?? branchPorts["origin/main"] ?? ""]
+    comparisonTask?.cancel()
+    comparisonIDs = []
+    working = true
+    revision += 1
+    message = ""
+    do {
+      inventory = try await DevServerBackend.call(args,as:DevServerInventory.self)
+      comparisonIDs = inventory.comparison ?? []
+      working = false
+    } catch {
+      message = error.localizedDescription
+      working = false
+      return
+    }
+    comparisonTask = Task {
+      for _ in 0..<30 {
+        if Task.isCancelled { return }
+        if let urls = comparisonURLs(route) {
+          urls.forEach { NSWorkspace.shared.open($0) }
+          return
+        }
+        await refresh()
+        try? await Task.sleep(for:.seconds(1))
+      }
+      if !Task.isCancelled { message = "Waiting for both branches on separate ports. Check their server logs." }
+    }
+  }
+
+  func openComparisonBranch(_ server: DevServer) {
+    if let url = server.browserURL(route:comparisonRoute) { NSWorkspace.shared.open(url) }
+  }
   @Published var inventory = DevServerInventory(projects:[],servers:[])
   @Published var message = ""
   @Published var working = false
@@ -104,12 +236,24 @@ enum DevServerBackend {
     do {
       let card = expanded
       let cardToken = selection
-      let updated = try await DevServerBackend.call(["list"] + (card.map { [$0] } ?? []),as:DevServerInventory.self)
+      let pinnedPort = pin.flatMap { pin in
+        (Self.preferences.dictionary(forKey:"branchPorts:" + pin.project) as? [String:String])?[pin.branch]
+      }
+      let updated = try await DevServerBackend.call(["list",card ?? "",pinnedPort ?? ""],as:DevServerInventory.self)
       if revision == token {
         inventory = updated
+        updatePin(portBusy:updated.pinnedPortBusy == true)
         if selection == cardToken, let latest = updated.currentBranch { current = latest }
       }
-    } catch { if revision == token { message = error.localizedDescription } }
+    } catch {
+      if revision == token {
+        message = error.localizedDescription
+        if pin != nil, pinStatus != "Unavailable" {
+          pinStatus = "Unavailable"
+          NotificationCenter.default.post(name:Self.activityChanged,object:nil)
+        }
+      }
+    }
   }
   func perform(_ args: [String]) async {
     guard !working else { return }
@@ -192,6 +336,10 @@ struct ServersView: View {
       Text(server.ports.isEmpty ? server.status : server.ports.map { ":\($0)" }.joined(separator:" "))
         .font(.system(size:11,weight:.medium,design:.monospaced)).foregroundStyle(server.ports.isEmpty ? secondary : green)
         .padding(.horizontal,7).padding(.vertical,4).background(Color.white.opacity(0.05),in:Capsule())
+      icon(model.pin == DevServerPin(project:server.project,branch:server.branch) ? "pin.fill" : "pin",
+           "Pin \(server.branch) in the island") {
+        model.selectPin(project:server.project,branch:server.branch)
+      }
       if !server.log.isEmpty {
         icon("doc.plaintext","Open server log") { NSWorkspace.shared.open(URL(fileURLWithPath:server.log)) }
       }
@@ -250,6 +398,24 @@ struct ServersView: View {
             } label: { Label(occupied ? "Running" : "Start",systemImage:occupied ? "checkmark" : "play.fill").font(.system(size:12,weight:.semibold)) }
             .buttonStyle(.borderedProminent).tint(green).foregroundStyle(.black)
             .disabled(model.working || selected.isEmpty || occupied || model.command.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+          }
+          HStack {
+            TextField("Route", text:$model.comparisonRoute).textFieldStyle(.roundedBorder)
+              .accessibilityLabel("Comparison route")
+            Button("Compare with main") { Task { await model.compare(project) } }
+              .disabled(model.working || selected.isEmpty || selected == "main" || model.command.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            icon(model.pin == DevServerPin(project:project.path,branch:selected) ? "pin.fill":"pin",
+                 "Pin selected branch in the island") {
+              model.selectPin(project:project.path,branch:selected)
+            }.disabled(selected.isEmpty)
+          }
+          if model.comparisonServers.first?.project == project.path {
+            HStack {
+              ForEach(model.comparisonServers) { server in
+                Button("Open " + server.branch) { model.openComparisonBranch(server) }
+                  .disabled(server.browserURL(route:model.comparisonRoute) == nil)
+              }
+            }
           }
         }.padding(12)
         ForEach(model.inventory.servers.filter{$0.project==project.path}) { server in

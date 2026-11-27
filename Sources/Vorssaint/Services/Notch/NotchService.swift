@@ -573,10 +573,16 @@ final class NotchService: ObservableObject {
         activitySelection.current(available: awaitsTrackNotice ? compactActivities.filter { $0 != .music } : compactActivities)
     }
 
+    private var pinnedServerActivity = false
+
     var compactActivities: [NotchCompactActivity] {
-        NotchSupport.compactActivities(timer: hasTimerActivity, watch: hasWatchActivity, downloads: hasDownloadActivity,
-                                      agents: hasAgentActivity, calendar: hasCalendarActivity,
-                                      music: hasMusicActivity, keepAwake: hasKeepAwakeActivity)
+        var activities = NotchSupport.compactActivities(timer: hasTimerActivity, watch: hasWatchActivity,
+            downloads: hasDownloadActivity, agents: hasAgentActivity, calendar: hasCalendarActivity,
+            music: hasMusicActivity, keepAwake: hasKeepAwakeActivity)
+        #if VORSSAINT_INTEGRATED
+        if pinnedServerActivity && modules.contains(.devServers) { activities.insert(.devServer, at: 0) }
+        #endif
+        return activities
     }
 
     var showsCompactActivityPicker: Bool {
@@ -695,6 +701,7 @@ final class NotchService: ObservableObject {
         case .downloads:
             let name = NotchDownloadService.shared.items.first { $0.active && !$0.completed }?.name
             return geometry.compactDownloadGeometry(wing: NotchDownloadSupport.compactWing(for: name, in: geometry))
+        case .devServer: return geometry.compactAgentGeometry(wing: 88)
         case .agents: return geometry.compactAgentGeometry(wing: agentStripWing(in: geometry))
         case .watch: return geometry.compactWatchGeometry(wing: watchStripWing(in: geometry))
         case .calendar:
@@ -1113,6 +1120,8 @@ final class NotchService: ObservableObject {
             return layout.calendarSurface(title: layout.calendarTitle(countdown, language: language),
                                           time: NotchCalendarSupport.timeText(countdown, locale: language.formattingLocale()),
                                           geometry: geometry, calendarLeadTime: NotchCalendarService.shared.countdownLeadTime)
+        case .devServer:
+            return layout.watchSurface(reading: "Port busy", thumbnail: false, geometry: geometry)
         case .watch:
             let watch = NotchWatchService.shared
             return layout.watchSurface(reading: watch.headline, thumbnail: watch.showsThumbnail, geometry: geometry)
@@ -1171,6 +1180,12 @@ final class NotchService: ObservableObject {
         if !running {
             running = true
             installObservers()
+            if AppInfo.usesForkUpdateFeed {
+                Task { @MainActor [weak self] in
+                    ServerModel.shared.monitorPin()
+                    self?.refreshPinnedServerActivity()
+                }
+            }
         }
         syncShortcut()
         if !NotchTimerSupport.isEnabled() { NotchTimerService.shared.stop() }
@@ -3789,7 +3804,24 @@ final class NotchService: ObservableObject {
         fullscreenEnvironmentDidChange()
     }
 
+    @MainActor private func refreshPinnedServerActivity() {
+        let pinned = ServerModel.shared.pin != nil
+        let newlyPinned = pinned && !pinnedServerActivity
+        pinnedServerActivity = pinned
+        if newlyPinned && compactActivities.contains(.devServer) {
+            selectCompactActivity(.devServer)
+        } else {
+            objectWillChange.send()
+            refreshPresentation()
+        }
+    }
+
     private func installObservers() {
+        if AppInfo.usesForkUpdateFeed {
+            observe(.default, ServerModel.activityChanged) { [weak self] in
+                Task { @MainActor in self?.refreshPinnedServerActivity() }
+            }
+        }
         observe(.default, NSMenu.didBeginTrackingNotification) { [weak self] in
             guard let self else { return }
             self.activityPickerMenuOpen = self.showsCompactActivityPicker

@@ -822,7 +822,7 @@ enum NotchMusicStripLayout {
 }
 
 enum NotchCompactActivity: String, Identifiable {
-    case timer, watch, downloads, agents, calendar, music, keepAwake
+    case timer, watch, downloads, agents, calendar, music, keepAwake, devServer
 
     var id: String { rawValue }
 
@@ -834,6 +834,7 @@ enum NotchCompactActivity: String, Identifiable {
         case .agents: return FeatureStrings.notchAgents(language).title
         case .calendar: return FeatureStrings.notchCalendar(language).title
         case .music: return FeatureStrings.notch(language).music
+        case .devServer: return "Dev Server"
         case .keepAwake: return Strings.localized(language).keepAwakeTitle
         }
     }
@@ -847,6 +848,7 @@ enum NotchCompactActivity: String, Identifiable {
         case .agents: return .agents
         case .calendar: return .calendar
         case .music: return .music
+        case .devServer: return .devServers
         case .keepAwake: return .controls
         }
     }

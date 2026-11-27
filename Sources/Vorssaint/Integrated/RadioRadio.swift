@@ -18,8 +18,24 @@ struct RadioPick: Identifiable, Equatable, Codable {
   var uri: String? = nil
   var recording: String? = nil
   var broadcastURL: URL? = nil
+  var cursor: RadioBroadcastCursor? = nil
+
+  var canFollowBroadcast: Bool { cursor != nil || wfmuBroadcastURL != nil }
+
+  var wfmuBroadcastURL: URL? {
+    guard let url = broadcastURL, url.scheme == "https",
+          ["wfmu.org", "www.wfmu.org"].contains(url.host ?? ""),
+          url.path.range(of: #"^/playlists/shows/[0-9]+$"#, options:.regularExpression) != nil
+    else { return nil }
+    return url
+  }
   var id: String { radioNormalized(artist) + "|" + radioNormalized(title) }
 }
+struct RadioBroadcastCursor: Codable, Equatable {
+  let show, play: Int
+  let airdate: String
+}
+
 struct RadioSnapshot: Decodable {
   let title, artist, uri: String
   let position: Double
@@ -68,7 +84,8 @@ enum RadioArchive {
       guard let artist = row.artist, let title = row.song else { return nil }
       return RadioPick(
         artist: artist, title: title, broadcast: "KEXP · " + String(row.airdate.prefix(10)),
-        recording: row.recording_id, broadcastURL:broadcastURL(row.airdate))
+        recording: row.recording_id, broadcastURL:broadcastURL(row.airdate),
+        cursor: RadioBroadcastCursor(show:row.show,play:row.id,airdate:row.airdate))
     }
   }
   static func lookup(_ title: String) async throws -> [RadioPick] {
@@ -83,10 +100,73 @@ enum RadioArchive {
       }
       let pick = RadioPick(
         artist: artist, title: song, broadcast: "KEXP · " + String(row.airdate.prefix(10)),
-        uri: saved?.uri, recording: row.recording_id, broadcastURL:broadcastURL(row.airdate))
+        uri: saved?.uri, recording: row.recording_id, broadcastURL:broadcastURL(row.airdate),
+        cursor: RadioBroadcastCursor(show:row.show,play:row.id,airdate:row.airdate))
       return seen.insert(pick.id).inserted ? pick : nil
     }
   }
+  static func continuation(after pick: RadioPick) async throws -> [RadioPick] {
+    if let cursor = pick.cursor {
+      let plays = try await plays([("airdate_after", cursor.airdate), ("ordering", "airdate"), ("limit", "100")])
+      guard let index = plays.firstIndex(where:{ $0.show == cursor.show && $0.id == cursor.play }) else {
+        throw RadioError("Could not find this play in its broadcast.")
+      }
+      let ordered = plays.dropFirst(index + 1).prefix { $0.show == cursor.show }
+      return ordered.compactMap { play in
+        guard let artist = play.artist, !artist.isEmpty, let title = play.song, !title.isEmpty else { return nil }
+        return RadioPick(artist:artist, title:title, broadcast:pick.broadcast,
+                         recording:play.recording_id, broadcastURL:pick.broadcastURL,
+                         cursor:RadioBroadcastCursor(show:play.show,play:play.id,airdate:play.airdate))
+      }
+    }
+    guard let url = pick.wfmuBroadcastURL else { return [] }
+    var request = URLRequest(url:url)
+    request.timeoutInterval = 12
+    let (data,response) = try await URLSession.shared.data(for:request)
+    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+      throw RadioError("The WFMU archive didn’t respond.")
+    }
+    let page = String(decoding:data,as:UTF8.self)
+    let rows = wfmuTracks(in:page, broadcast:pick.broadcast, url:url)
+    guard let index = rows.firstIndex(where:{ $0.id == pick.id }) else {
+      throw RadioError("Could not find this track in the WFMU broadcast.")
+    }
+    return Array(rows.dropFirst(index + 1))
+  }
+
+  static func wfmuTracks(in page: String, broadcast: String, url: URL) -> [RadioPick] {
+    let pattern = #"drop_[0-9]+_summary_html">\s*&quot;(.*?)&quot; by &quot;(.*?)&quot;\s*</span>"#
+    let expression = try! NSRegularExpression(pattern:pattern,options:.dotMatchesLineSeparators)
+    return expression.matches(in:page,range:NSRange(page.startIndex...,in:page)).compactMap { match in
+      guard let titleRange = Range(match.range(at:1),in:page), let artistRange = Range(match.range(at:2),in:page) else { return nil }
+      let title = cleanWFMUName(String(page[titleRange]))
+      let artist = cleanWFMUName(String(page[artistRange]))
+      let key = radioNormalized(artist) + "|" + radioNormalized(title)
+      return RadioPick(artist:artist,title:title,broadcast:broadcast,
+                       uri:archiveShelf.first { $0.id == key }?.uri,broadcastURL:url)
+    }
+  }
+
+  private static func cleanWFMUName(_ text: String) -> String {
+    let named = ["&amp;":"&", "&lt;":"<", "&gt;":">", "&apos;":"'", "&quot;":"\"", "&nbsp;":" "]
+    let entities = try! NSRegularExpression(pattern:#"&(?:#x[0-9a-fA-F]+|#[0-9]+|[a-z]+);"#)
+    var clean = text
+    for item in entities.matches(in:text,range:NSRange(text.startIndex...,in:text)).reversed() {
+      guard let range = Range(item.range,in:clean) else { continue }
+      let entity = String(clean[range])
+      if let value = named[entity] {
+        clean.replaceSubrange(range,with:value)
+      } else if entity.hasPrefix("&#") {
+        let hex = entity.hasPrefix("&#x")
+        if let code = UInt32(entity.dropFirst(hex ? 3 : 2).dropLast(),radix:hex ? 16 : 10),
+           let scalar = Unicode.Scalar(code) {
+          clean.replaceSubrange(range,with:String(scalar))
+        }
+      }
+    }
+    return clean.trimmingCharacters(in:.whitespacesAndNewlines)
+  }
+
   static func local(_ t: RadioSnapshot) -> [RadioPick] {
     guard radioNormalized(t.artist.components(separatedBy: ",").first ?? "") == "massive attack",
       radioNormalized(t.title) == "teardrop"
@@ -114,7 +194,8 @@ enum RadioArchive {
             i,
             RadioPick(
               artist: next.artist!, title: next.song!,
-              broadcast: "KEXP · " + String(a.airdate.prefix(10)), recording: next.recording_id, broadcastURL:broadcastURL(a.airdate))
+              broadcast: "KEXP · " + String(a.airdate.prefix(10)), recording: next.recording_id, broadcastURL:broadcastURL(a.airdate),
+              cursor: RadioBroadcastCursor(show:next.show,play:next.id,airdate:next.airdate))
           )
         }
       }

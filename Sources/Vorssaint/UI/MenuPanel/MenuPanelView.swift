@@ -287,7 +287,9 @@ struct MenuPanelView: View {
         let bannerHeight = updates.state.showsMenuPanelBanner
             ? (max(updateBannerHeight, 48) + 12)
             : 0
-        return 180 + bannerHeight
+        // Header height, vertical padding and its gap in the stack.
+        let heightWithoutHeader: CGFloat = 132
+        return heightWithoutHeader + (AppInfo.usesForkUpdateFeed ? 0 : 48) + bannerHeight
     }
 
     private var estimatedNavigableContentHeight: CGFloat {
@@ -451,8 +453,8 @@ struct MenuPanelView: View {
         CleaningModeManager.shared.activate()
     }
 
-    private var header: some View {
-        MenuPanelHeader()
+    @ViewBuilder private var header: some View {
+        if !AppInfo.usesForkUpdateFeed { MenuPanelHeader() }
     }
 
     private var footer: some View {
