@@ -55,7 +55,14 @@ enum RadioArchive {
     url.queryItems = pairs.map { URLQueryItem(name: $0.0, value: $0.1) }
     var request = URLRequest(url: url.url!)
     request.timeoutInterval = 10
-    let (data, response) = try await URLSession.shared.data(for: request)
+    let (data, response): (Data, URLResponse)
+    do {
+      (data, response) = try await URLSession.shared.data(for: request)
+    } catch let error as URLError where error.code == .timedOut {
+      // Give the archive a moment, and let a new search cancel the pending retry.
+      try await Task.sleep(for: .milliseconds(500))
+      (data, response) = try await URLSession.shared.data(for: request)
+    }
     guard (response as? HTTPURLResponse)?.statusCode == 200 else {
       throw RadioError("The KEXP archive is temporarily unavailable.")
     }
