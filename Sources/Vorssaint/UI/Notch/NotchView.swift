@@ -599,6 +599,8 @@ struct NotchView: View {
             case .scratchpad: NotchScratchpadView(service: service)
             case .agents: NotchAgentsView(size: pageSize)
             case .watch: NotchWatchView(size: pageSize)
+            case .radioAfter: IntegratedRadioPage()
+            case .devServers: IntegratedServersPage()
             }
         }
     }
@@ -834,6 +836,8 @@ extension NotchModule: PanelOrderItem {
         case .scratchpad: return FeatureStrings.scratchpad(language).pageTitle
         case .agents: return FeatureStrings.notchAgents(language).title
         case .watch: return FeatureStrings.notchWatch(language).title
+        case .radioAfter: return "Radio After"
+        case .devServers: return "Dev Servers"
         }
     }
 }

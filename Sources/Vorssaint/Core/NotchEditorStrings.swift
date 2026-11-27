@@ -94,6 +94,8 @@ struct NotchEditorStrings {
         case .scratchpad: return scratchpadSummary
         case .agents: return agentsSummary
         case .watch: return watchSummary
+        case .radioAfter: return "Spotify playback and radio recommendations."
+        case .devServers: return "Development servers and Git worktrees."
         }
     }
 }

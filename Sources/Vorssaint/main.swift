@@ -11,6 +11,11 @@ if let command = SettingsBackupSupport.command(in: CommandLine.arguments) {
 
 SuperKeyMappingGuard.runIfRequestedAndExit()
 Defaults.register()
+#if VORSSAINT_INTEGRATED
+if CommandLine.arguments.contains("--integrated-smoke-test") {
+    MainActor.assumeIsolated { IntegratedSmokeTest.runAndExit() }
+}
+#endif
 let configuredFeatureKeys = SettingsBackup.applyConfigFileAtLaunch()
 NotchControlItem.keyboardLightIsSupported = { BrightnessService.keyboardLightIsSupported }
 MouseAccelerationGuard.runIfRequestedAndExit()

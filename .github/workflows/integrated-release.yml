@@ -1,0 +1,112 @@
+name: Build stable Vorssaint releases for Notch Desk
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notch-desk-release
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    if: github.repository == 'Saveli0S/vorssaint-utils'
+    runs-on: ubuntu-latest
+    outputs:
+      upstream: ${{ steps.release.outputs.upstream }}
+    steps:
+      - name: Find unbuilt stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          stable=$(gh release view --repo vorssaint/vorssaint-utils --json tagName,isDraft,isPrerelease \
+            --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName')
+          [[ "$stable" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          ready=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 \
+            --json tagName --jq '.[].tagName')
+          if ! grep -Fxq "notch-desk-$stable" <<< "$ready"; then
+            echo "upstream=$stable" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.upstream != ''
+    runs-on: macos-26
+    timeout-minutes: 50
+    env:
+      STABLE: ${{ needs.detect.outputs.upstream }}
+      ADHOC_ONLY: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge official tag into the integrated branch
+        run: Tools/merge-stable.sh "$STABLE"
+      - name: Test and assemble
+        run: |
+          ./build.sh --integrated --test
+          ./build.sh --integrated
+          app="build/stage.noindex/Notch Desk.app"
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/VorssaintIntegrated" --selftest
+          "$app/Contents/MacOS/VorssaintIntegrated" --integrated-smoke-test
+          mkdir -p artifact
+          ditto -c -k --keepParent "$app" artifact/Notch-Desk.zip
+          tree=$(git rev-parse 'HEAD^{tree}')
+          upstream_commit=$(git rev-parse 'FETCH_HEAD^{commit}')
+          checksum=$(shasum -a 256 artifact/Notch-Desk.zip | awk '{print $1}')
+          jq -n --arg tag "$STABLE" --arg tree "$tree" --arg upstream "$upstream_commit" --arg hash "$checksum" \
+            '{upstreamTag:$tag,sourceTree:$tree,upstreamCommit:$upstream,archive:"Notch-Desk.zip",sha256:$hash}' > artifact/integrated-update.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: notch-desk-package
+          path: artifact/
+          if-no-files-found: error
+
+  publish:
+    needs: [detect, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      STABLE: ${{ needs.detect.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: notch-desk-package
+          path: artifact
+      - name: Publish archive and corresponding source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          Tools/merge-stable.sh "$STABLE"
+          manifest=artifact/integrated-update.json
+          test "$(jq -r .sourceTree "$manifest")" = "$(git rev-parse 'HEAD^{tree}')"
+          test "$(jq -r .upstreamCommit "$manifest")" = "$(git rev-parse 'FETCH_HEAD^{commit}')"
+          test "$(jq -r .sha256 "$manifest")" = "$(sha256sum artifact/Notch-Desk.zip | cut -d' ' -f1)"
+          tag="notch-desk-$STABLE"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            test "$(git rev-parse "$tag^{tree}")" = "$(jq -r .sourceTree "$manifest")"
+          else
+            git push origin "HEAD:refs/tags/$tag"
+          fi
+          if ! gh release view "$tag" --json isDraft >/dev/null 2>&1; then
+            gh release create "$tag" --draft --verify-tag --title "Notch Desk · $STABLE" \
+              --notes "Unofficial build of Vorssaint $STABLE with Radio After and Dev Servers. The archive is ad-hoc signed and not notarized. Updates are installed manually."
+          fi
+          test "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true
+          gh release upload "$tag" artifact/Notch-Desk.zip artifact/integrated-update.json --clobber
+          gh release edit "$tag" --draft=false --latest

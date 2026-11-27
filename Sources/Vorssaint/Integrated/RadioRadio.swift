@@ -1,0 +1,231 @@
+import Foundation
+import Security
+
+struct RadioError: LocalizedError {
+  let message: String
+  init(_ message: String) { self.message = message }
+  var errorDescription: String? { message }
+}
+func radioNormalized(_ s: String) -> String {
+  s.folding(
+    options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX")
+  )
+  .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(
+    separator: " ")
+}
+struct RadioPick: Identifiable, Equatable, Codable {
+  let artist, title, broadcast: String
+  var uri: String? = nil
+  var recording: String? = nil
+  var broadcastURL: URL? = nil
+  var id: String { radioNormalized(artist) + "|" + radioNormalized(title) }
+}
+struct RadioSnapshot: Decodable {
+  let title, artist, uri: String
+  let position: Double
+  let playing: Bool
+  var duration: Double? = nil
+  var startedURI: String? = nil
+}
+enum RadioArchive {
+  struct Play: Decodable {
+    let id, show: Int
+    let artist, song, recording_id: String?
+    let airdate: String
+  }
+  struct Result: Decodable { let results: [Play] }
+  static func plays(_ pairs: [(String, String)]) async throws -> [Play] {
+    var url = URLComponents(string: "https://api.kexp.org/v2/plays/")!
+    url.queryItems = pairs.map { URLQueryItem(name: $0.0, value: $0.1) }
+    var request = URLRequest(url: url.url!)
+    request.timeoutInterval = 10
+    let (data, response) = try await URLSession.shared.data(for: request)
+    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+      throw RadioError("The KEXP archive is temporarily unavailable.")
+    }
+    return try JSONDecoder().decode(Result.self, from: data).results
+  }
+  static func broadcastURL(_ airdate:String) -> URL? {
+    let format = ISO8601DateFormatter()
+    format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    guard let date = format.date(from: airdate) ?? ISO8601DateFormatter().date(from: airdate) else { return nil }
+    return URL(string:"https://www.kexp.org/archive/?t="+String(Int64(date.timeIntervalSince1970*1000)))
+  }
+  static let archiveShelf = [
+    RadioPick(
+      artist: "Yazmin Lacey", title: "Legacy", broadcast: "WFMU · Mona · 24.03.2023",
+      uri: "spotify:track:6VuhGcZXZobwzMTTC7nAji", broadcastURL:URL(string:"https://wfmu.org/playlists/shows/126002")),
+    RadioPick(
+      artist: "Flying Saucer Attack", title: "In the Light of Time",
+      broadcast: "WFMU · Airborne Event · 04.05.2024", uri: "spotify:track:01dZiTlQNke5Dw1Q4AbhYu", broadcastURL:URL(string:"https://www.wfmu.org/playlists/shows/139554")),
+    RadioPick(
+      artist: "Massive Attack", title: "Teardrop", broadcast: "WFMU · Mona · 24.03.2023",
+      uri: "spotify:track:67Hna13dNDkZvBpTXRIaOJ", broadcastURL:URL(string:"https://wfmu.org/playlists/shows/126002")),
+  ]
+  static func recent(offset: Int) async throws -> [RadioPick] {
+    let rows = try await plays([("limit", "12"), ("offset", String(offset))])
+    return rows.compactMap { row in
+      guard let artist = row.artist, let title = row.song else { return nil }
+      return RadioPick(
+        artist: artist, title: title, broadcast: "KEXP · " + String(row.airdate.prefix(10)),
+        recording: row.recording_id, broadcastURL:broadcastURL(row.airdate))
+    }
+  }
+  static func lookup(_ title: String) async throws -> [RadioPick] {
+    let rows = try await plays([("song", title), ("limit", "20")])
+    var seen = Set<String>()
+    return rows.compactMap { row in
+      guard let artist = row.artist, let song = row.song,
+        radioNormalized(song).contains(radioNormalized(title))
+      else { return nil }
+      let saved = archiveShelf.first {
+        radioNormalized($0.title) == radioNormalized(song) && radioNormalized($0.artist) == radioNormalized(artist)
+      }
+      let pick = RadioPick(
+        artist: artist, title: song, broadcast: "KEXP · " + String(row.airdate.prefix(10)),
+        uri: saved?.uri, recording: row.recording_id, broadcastURL:broadcastURL(row.airdate))
+      return seen.insert(pick.id).inserted ? pick : nil
+    }
+  }
+  static func local(_ t: RadioSnapshot) -> [RadioPick] {
+    guard radioNormalized(t.artist.components(separatedBy: ",").first ?? "") == "massive attack",
+      radioNormalized(t.title) == "teardrop"
+    else { return [] }
+    return Array(archiveShelf.prefix(2))
+  }
+  static func search(_ t: RadioSnapshot) async throws -> [RadioPick] {
+    let artist = t.artist.components(separatedBy: ", ").first ?? t.artist
+    let anchors = try await plays([("artist", artist), ("song", t.title), ("limit", "6")])
+    return try await withThrowingTaskGroup(of: (Int, RadioPick?).self) { group in
+      for (i, a) in anchors.enumerated()
+      where radioNormalized(a.song ?? "") == radioNormalized(t.title)
+        && radioNormalized(a.artist ?? "") == radioNormalized(artist)
+      {
+        group.addTask {
+          let rows = try await plays([
+            ("airdate_after", a.airdate), ("ordering", "airdate"), ("limit", "10"),
+          ])
+          guard let index = rows.firstIndex(where: { $0.id == a.id }) else { return (i, nil) }
+          let next = rows.dropFirst(index + 1).prefix(while: { $0.show == a.show }).first {
+            !($0.song ?? "").isEmpty && !($0.artist ?? "").isEmpty
+          }
+          guard let next else { return (i, nil) }
+          return (
+            i,
+            RadioPick(
+              artist: next.artist!, title: next.song!,
+              broadcast: "KEXP · " + String(a.airdate.prefix(10)), recording: next.recording_id, broadcastURL:broadcastURL(a.airdate))
+          )
+        }
+      }
+      var found: [(Int, RadioPick)] = []
+      for try await (i, pick) in group { if let pick { found.append((i, pick)) } }
+      var seen = Set<String>()
+      return found.sorted { $0.0 < $1.0 }.map(\.1).filter {
+        seen.insert($0.id).inserted && $0.id != radioNormalized(artist) + "|" + radioNormalized(t.title)
+      }
+    }
+  }
+}
+enum RadioCatalog {
+  static let service = "RadioAfter.SpotifyCatalog"
+  static var stored: Data? {
+    let q: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+      kSecAttrAccount as String: "credentials", kSecReturnData as String: true,
+    ]
+    var item: CFTypeRef?
+    return SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess ? item as? Data : nil
+  }
+  static func save(_ id: String, _ secret: String) throws {
+    guard !id.isEmpty, !secret.isEmpty else {
+      throw RadioError("Enter your Spotify app’s client ID and client secret.")
+    }
+    let q: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+      kSecAttrAccount as String: "credentials",
+    ]
+    let values: [String: Any] = [kSecValueData as String: Data("\(id):\(secret)".utf8)]
+    var status = SecItemUpdate(q as CFDictionary, values as CFDictionary)
+    if status == errSecItemNotFound {
+      status = SecItemAdd(q.merging(values) { _, v in v } as CFDictionary, nil)
+    }
+    guard status == errSecSuccess else { throw RadioError("Couldn’t save your credentials to Keychain.") }
+  }
+  static func resolve(_ p: RadioPick) async throws -> String {
+    if let uri = p.uri { return uri }
+    if let mbid = p.recording, UUID(uuidString: mbid) != nil,
+      let url = URL(
+        string: "https://labs.api.listenbrainz.org/spotify-id-from-mbid/json?recording_mbid=" + mbid
+      )
+    {
+      struct Mapping: Decodable {
+        let recording_mbid: String
+        let spotify_track_ids: [String]?
+      }
+      var request = URLRequest(url: url)
+      request.timeoutInterval = 5
+      if let (data, response) = try? await URLSession.shared.data(for: request),
+        (response as? HTTPURLResponse)?.statusCode == 200,
+        let rows = try? JSONDecoder().decode([Mapping].self, from: data),
+        let id = rows.first(where: { $0.recording_mbid == mbid })?.spotify_track_ids?.first,
+        id.range(of: "^[A-Za-z0-9]{22}$", options: .regularExpression) != nil
+      {
+        return "spotify:track:" + id
+      }
+    }
+    let token: String
+    if await SpotifyAccount.shared.connected { token = try await SpotifyAccount.shared.token() }
+    else { token = try await catalogToken() }
+    var req: URLRequest
+    var components = URLComponents(string: "https://api.spotify.com/v1/search")!
+    components.queryItems = [
+      URLQueryItem(name: "q", value: p.artist + " " + p.title),
+      URLQueryItem(name: "type", value: "track"), URLQueryItem(name: "limit", value: "10"),
+    ]
+    req = URLRequest(url: components.url!)
+    req.timeoutInterval = 12
+    req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+    struct Artist: Decodable { let name: String }
+    struct Track: Decodable {
+      let name, uri: String
+      let artists: [Artist]
+    }
+    struct Items: Decodable { let items: [Track] }
+    struct Reply: Decodable { let tracks: Items }
+    let (body, http) = try await URLSession.shared.data(for: req)
+    guard (http as? HTTPURLResponse)?.statusCode == 200 else {
+      throw RadioError("Spotify search is temporarily unavailable.")
+    }
+    let tracks = try JSONDecoder().decode(Reply.self, from: body).tracks.items
+    guard
+      let hit = tracks.first(where: {
+        radioNormalized($0.name) == radioNormalized(p.title)
+          && $0.artists.contains { radioNormalized($0.name) == radioNormalized(p.artist) }
+      })
+    else {
+      throw RadioError("No exact match. Use the search icon to choose a version in Spotify.")
+    }
+    return hit.uri
+  }
+  private static func catalogToken() async throws -> String {
+    guard let credentials = stored else {
+      throw RadioError(
+        "Connect your Spotify app in Settings for automatic lookup, or use the search icon next to a track to find it in Spotify."
+      )
+    }
+    var req = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
+    req.httpMethod = "POST"
+    req.timeoutInterval = 12
+    req.setValue("Basic " + credentials.base64EncodedString(), forHTTPHeaderField: "Authorization")
+    req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+    req.httpBody = Data("grant_type=client_credentials".utf8)
+    struct Token: Decodable { let access_token: String }
+    let (data, response) = try await URLSession.shared.data(for: req)
+    guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+      throw RadioError("Spotify rejected these credentials. Reconnect your Spotify account in Settings.")
+    }
+    return try JSONDecoder().decode(Token.self, from: data).access_token
+  }
+
+}

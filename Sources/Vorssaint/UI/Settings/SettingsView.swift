@@ -634,6 +634,9 @@ struct UpdatesView: View {
     @AppStorage(DefaultsKey.releaseNotesOnUpdate) private var showWhatsNewAfter = true
 
     var body: some View {
+        #if VORSSAINT_INTEGRATED
+        IntegratedUpdatesView()
+        #else
         Section(l10n.s.updatesSection) {
             Toggle(l10n.s.autoCheckToggle, isOn: $autoCheck)
                 .onChange(of: autoCheck) { _, value in
@@ -680,6 +683,7 @@ struct UpdatesView: View {
                     .foregroundStyle(.tertiary)
             }
         }
+        #endif
     }
 
     @ViewBuilder

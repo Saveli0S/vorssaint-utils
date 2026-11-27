@@ -25,7 +25,10 @@ let iconSizes: [(name: String, px: Int, icnsType: String?)] = [
 let outDir = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "AppIcon.iconset"
 let scriptDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
 let projectDir = scriptDir.deletingLastPathComponent()
-let logoPath = projectDir.appendingPathComponent("Resources/Brand/logo.png").path
+let brand = CommandLine.arguments.count > 2
+    ? URL(fileURLWithPath: CommandLine.arguments[2])
+    : projectDir.appendingPathComponent("Resources/Brand")
+let logoPath = brand.appendingPathComponent("logo.png").path
 
 guard let logo = NSImage(contentsOfFile: logoPath),
       let logoTIFF = logo.tiffRepresentation,
@@ -35,7 +38,7 @@ else {
     exit(1)
 }
 
-let appIconPath = projectDir.appendingPathComponent("Resources/Brand/AppIcon-Default.png").path
+let appIconPath = brand.appendingPathComponent("AppIcon-Default.png").path
 guard let appIconMaster = NSImage(contentsOfFile: appIconPath) else {
     print("could not load \(appIconPath)")
     exit(1)

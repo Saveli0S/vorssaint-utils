@@ -25,6 +25,14 @@ enum AppInfo {
         (Bundle.main.bundleIdentifier ?? "").hasSuffix(".dev")
     }
 
+    static let usesForkUpdateFeed: Bool = {
+        #if VORSSAINT_INTEGRATED
+        true
+        #else
+        false
+        #endif
+    }()
+
     /// True when the current version is a pre-release (e.g. 3.3.4-beta.1 or 3.3.4-rc.1).
     static var isBeta: Bool {
         if isDeveloperBuild && UserDefaults.standard.bool(forKey: DefaultsKey.simulateBetaUI) {
