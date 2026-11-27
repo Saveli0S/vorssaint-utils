@@ -2,7 +2,8 @@ name: Build stable Vorssaint releases for Notch Desk
 
 on:
   schedule:
-    - cron: '23 * * * *'
+    # GitHub cron wakes weekly. The step below checks releases on alternate weeks.
+    - cron: '23 6 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -26,6 +27,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            # Start on Monday, 2026-11-30, and keep the same parity across years.
+            start=$(date -u -d 2026-11-30 +%s)
+            elapsed=$(($(date -u +%s) - start))
+            if (( elapsed < 0 || (elapsed / 604800) % 2 != 0 )); then
+              echo "Skipping the off week before checking upstream releases."
+              exit 0
+            fi
+          fi
           stable=$(gh release view --repo vorssaint/vorssaint-utils --json tagName,isDraft,isPrerelease \
             --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName')
           [[ "$stable" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
