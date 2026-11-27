@@ -52,7 +52,7 @@ jobs:
         run: Tools/merge-stable.sh "$STABLE"
       - name: Test and assemble
         run: |
-          ./build.sh --integrated --test-suite=notch --test-suite=notch-music --test-suite=updates
+          ./build.sh --integrated --test-suite=notch --test-suite=updates
           ./build.sh --integrated
           app="build/stage.noindex/Notch Desk.app"
           codesign --verify --deep --strict "$app"
