@@ -1856,8 +1856,13 @@ enum NotchSupport {
             .split(separator: ",").map(String.init))
         let stored = (defaults.string(forKey: DefaultsKey.notchModuleOrder) ?? "")
             .split(separator: ",").compactMap { NotchModule(rawValue: String($0)) }
+        #if VORSSAINT_INTEGRATED
+        let defaultOrder: [NotchModule] = [.controls, .radioAfter, .devServers]
+        #else
+        let defaultOrder: [NotchModule] = []
+        #endif
         var seen = Set<NotchModule>()
-        return (stored + NotchModule.allCases).filter {
+        return (stored + defaultOrder + NotchModule.allCases).filter {
             seen.insert($0).inserted && !hidden.contains($0.rawValue) && $0.isAvailable(in: defaults)
                 && ($0 != .timer || defaults.bool(forKey: DefaultsKey.notchTimerEnabled))
                 && ($0 != .camera || defaults.bool(forKey: DefaultsKey.notchCameraEnabled))

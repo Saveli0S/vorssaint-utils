@@ -10,7 +10,9 @@ import CryptoKit
 enum FanControlIdentifiers {
     static let teamID = "3D485NHW29"
 
-    #if VORSSAINT_DEVELOPMENT
+    #if VORSSAINT_INTEGRATED
+    static let appBundleID = "local.notchdesk.app"
+    #elseif VORSSAINT_DEVELOPMENT
     static let appBundleID = "com.vorssaint.utils.dev"
     #else
     static let appBundleID = "com.vorssaint.utils"

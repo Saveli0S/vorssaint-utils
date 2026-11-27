@@ -1756,7 +1756,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     }
 
     @objc private func menuCheckUpdates() {
-        UpdateService.shared.check(manual: true)
+        if AppInfo.usesForkUpdateFeed {
+            SettingsRouter.shared.page = .about
+        } else {
+            UpdateService.shared.check(manual: true)
+        }
         openSettingsWindow()
     }
 
@@ -1905,7 +1909,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             window.delegate = self
             settingsWindow = window
         }
-        settingsWindow?.title = L10n.shared.s.settingsTitle
+        settingsWindow?.title = AppInfo.usesForkUpdateFeed ? "Notch Desk Settings" : L10n.shared.s.settingsTitle
         if let window = settingsWindow {
             positionSettingsWindow(window, force: createdWindow, on: targetScreen)
         }
