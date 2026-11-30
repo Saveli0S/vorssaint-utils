@@ -425,6 +425,11 @@ def handle(action, args):
             if not any(p["path"]==root for p in projects):
                 projects.append({"path":root,"command":default_command(root)})
                 persist(state)
+        elif action=="remove":
+            remaining = [project for project in projects if project["path"] != args[0]]
+            if len(remaining) != len(projects):
+                projects = state["projects"] = remaining
+                persist(state)
         elif action=="branches":
             root = args[0]
             refs = git(root,"for-each-ref","--sort=-committerdate","--format=%(refname)%09%(symref)","refs/heads","refs/remotes").splitlines()

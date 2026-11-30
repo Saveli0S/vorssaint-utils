@@ -276,6 +276,24 @@ struct DevServerPin: Codable, Equatable {
       Task { await perform(["add",url.path]) }
     }
   }
+  func remove(_ project: DevServerProject) async {
+    guard !working else { return }
+    let wasComparing = comparisonServers.contains { $0.project == project.path }
+    await perform(["remove",project.path])
+    guard !inventory.projects.contains(where: { $0.path == project.path }) else { return }
+    if expanded == project.path {
+      expanded = nil
+      selection = UUID()
+    }
+    if wasComparing {
+      comparisonTask?.cancel()
+      comparisonTask = nil
+      comparisonIDs = []
+    }
+    if let pin, pin.project == project.path {
+      selectPin(project:pin.project, branch:pin.branch)
+    }
+  }
   func expand(_ project: DevServerProject) async {
     let token = UUID()
     selection = token
@@ -311,6 +329,7 @@ struct IslandOutline: Shape {
 
 struct ServersView: View {
   @ObservedObject var model: ServerModel
+  @State private var projectToRemove: String?
   private func icon(_ symbol:String,_ label:String,_ action:@escaping ()->Void)->some View {
     Button(action:action){ Image(systemName:symbol).frame(width:25,height:25) }
       .buttonStyle(.plain).help(label).accessibilityLabel(label)
@@ -357,15 +376,30 @@ struct ServersView: View {
       $0.project == project.path && $0.branch == selected && $0.status != "Exited"
     }
     return VStack(alignment:.leading,spacing:0){
-      Button { Task { await model.expand(project) } } label:{
-        HStack(spacing:9){
-          Image(systemName:"folder").foregroundStyle(green)
-          Text(project.name).font(.system(size:13,weight:.semibold))
+      HStack(spacing:4){
+        Button { Task { await model.expand(project) } } label:{
+          HStack(spacing:9){
+            Image(systemName:"folder").foregroundStyle(green)
+            Text(project.name).font(.system(size:13,weight:.semibold))
+            Spacer()
+            Image(systemName:open ? "chevron.up":"chevron.down").font(.caption.bold()).foregroundStyle(secondary)
+          }.padding(12).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(project.path)
+        icon("minus.circle","Remove \(project.name) from Dev Servers") { projectToRemove = project.path }
+          .foregroundStyle(secondary).padding(.trailing,8).disabled(model.working)
+      }
+      if projectToRemove == project.path {
+        Divider().padding(.horizontal,12)
+        HStack(spacing:8) {
+          Text("Remove \(project.name) from Dev Servers?").font(.caption)
           Spacer()
-          Image(systemName:open ? "chevron.up":"chevron.down").font(.caption.bold()).foregroundStyle(secondary)
-        }.padding(12).contentShape(Rectangle())
-      }.buttonStyle(.plain).help(project.path)
-      if open {
+          Button("Cancel") { projectToRemove = nil }
+          Button("Remove",role:.destructive) {
+            projectToRemove = nil
+            Task { await model.remove(project) }
+          }.disabled(model.working)
+        }.controlSize(.small).padding(12)
+      } else if open {
         Divider().padding(.horizontal,12)
         VStack(alignment:.leading,spacing:7){
           Text("Branch").font(.caption.weight(.medium)).foregroundStyle(secondary)
