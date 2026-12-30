@@ -14,6 +14,7 @@ struct NotchFilesView: View {
     @ObservedObject private var archives = NotchFileToolsService.shared
     @ObservedObject private var media = NotchFileToolsService.shared.media
     @State private var actionInputs: [URL] = []
+    @ObservedObject private var dropActions = DropActions.shared
     @State private var supportedTools: [MediaTool] = []
     @State private var showingActions = false
     @State private var outputPanel: NSSavePanel?
@@ -71,6 +72,13 @@ struct NotchFilesView: View {
                                revealSerial: shelf.addSerial,
                                sideways: true)
                     .frame(maxHeight: .infinity)
+            }
+            if AppInfo.usesForkUpdateFeed && (dropActions.working || !dropActions.status.isEmpty) {
+                HStack(spacing: 6) {
+                    if dropActions.working { ProgressView().controlSize(.small) }
+                    Text(dropActions.working ? "Running Drop Action…" : dropActions.status)
+                        .font(.caption).foregroundStyle(dropActions.failed ? .orange : .secondary).lineLimit(2)
+                }
             }
             if showsArchiveStatus {
                 archiveStatus
@@ -196,6 +204,10 @@ struct NotchFilesView: View {
 
     private var shelfActions: some View {
         HStack(spacing: 6) {
+            if AppInfo.usesForkUpdateFeed {
+                let inputs = shelf.fileURLsForActions()
+                DropActionsMenu(input: inputs.count == 1 ? inputs.first : nil)
+            }
             if AppFeature.mediaTools.isAvailable {
                 NotchIconButton(symbol: "wand.and.stars", title: l10n.s.mediaName) {
                     actionInputs = shelf.fileURLsForActions()

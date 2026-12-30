@@ -10,17 +10,20 @@ struct DevServer: Decodable, Identifiable {
   let id, project, path, branch, status, log: String
   let port: Int?
   let pid: Int
+  let startedAt: Int?
   let ports: [Int]
   let managed: Bool
   let scheme: String?
+  let readOnly: Bool?
 
-  func browserURL(route: String = "/") -> URL? {
+  func browserURL(route: String = "/", preferredPort: Int? = nil) -> URL? {
     guard status == "Running",
-          let listener = port.flatMap({ ports.contains($0) ? $0 : nil }) ?? (ports.count == 1 ? ports.first : nil),
+          let listener = [preferredPort, port].compactMap({ $0 }).first(where: { ports.contains($0) }) ??
+            (ports.count == 1 ? ports.first : nil),
           route.hasPrefix("/"), !route.hasPrefix("//"),
           var url = URLComponents(string: route), url.host == nil, url.scheme == nil
     else { return nil }
-    url.scheme = scheme == "https" ? "https" : "http"
+    url.scheme = (port == nil || listener == port) && scheme == "https" ? "https" : "http"
     url.host = "localhost"
     url.port = listener
     return url.url
@@ -32,7 +35,6 @@ struct DevServerInventory: Decodable {
   let servers: [DevServer]
   var currentBranch: String? = nil
   var comparison: [String]? = nil
-  var pinnedPortBusy: Bool? = nil
 }
 struct DevServerBranches: Decodable { let current: String; let branches: [String]; let aliases: [String:String] }
 
@@ -58,7 +60,7 @@ enum DevServerBackend {
   }
 }
 
-struct DevServerPin: Codable, Equatable {
+struct DevServerPin: Codable, Hashable {
   let project: String
   let branch: String
   var name: String { URL(fileURLWithPath:project).lastPathComponent }
@@ -69,73 +71,203 @@ struct DevServerPin: Codable, Equatable {
   nonisolated static let activityChanged = Notification.Name("notchDeskDevServerActivityChanged")
   @Published private(set) var pin: DevServerPin? = ServerModel.preferences.data(forKey:"islandServerPin")
     .flatMap { try? JSONDecoder().decode(DevServerPin.self, from:$0) }
-  @Published private(set) var pinStatus = "Stopped"
+  @Published private var hiddenInIsland: Set<DevServerPin> = ServerModel.preferences.data(forKey:"hiddenIslandServers")
+    .flatMap { try? JSONDecoder().decode(Set<DevServerPin>.self, from:$0) } ?? []
+  @Published private(set) var compactTarget: DevServerPin?
+  @Published private(set) var compactStatus = "Stopped"
   @Published var comparisonRoute = "/"
+  @Published private(set) var health: [String: DevServerChecks.Health] = [:]
+  @Published private(set) var capturing = false
+  @Published var logServerID: String?
+  @Published private(set) var logText = ""
+  private var probeTask: Task<Void, Never>?
   @Published private(set) var comparisonIDs: [String] = []
   private var comparisonTask: Task<Void,Never>?
-  private var pinTask: Task<Void,Never>?
+  private var monitorTask: Task<Void,Never>?
+  private var healthEndpoints: [String: URL] = [:]
 
-  var pinnedServer: DevServer? {
-    guard let pin else { return nil }
-    let rows = inventory.servers.filter { $0.project == pin.project && $0.branch == pin.branch }
-    return rows.first(where: { $0.status != "Exited" }) ?? rows.first
+  private var visiblePin: DevServerPin? {
+    pin.flatMap { hiddenInIsland.contains($0) ? nil : $0 }
+  }
+
+  private var pinnedServer: DevServer? {
+    guard let pin = visiblePin else { return nil }
+    return inventory.servers.first {
+      $0.project == pin.project && $0.branch == pin.branch && $0.status != "Exited"
+    }
+  }
+
+  private var compactServer: DevServer? {
+    if let pinnedServer { return pinnedServer }
+    return inventory.servers.filter { server in
+      !server.managed && health[server.id] == .ready &&
+        !hiddenInIsland.contains(DevServerPin(project:server.project, branch:server.branch))
+    }
+      .max { ($0.startedAt ?? 0, $0.pid) < ($1.startedAt ?? 0, $1.pid) }
+  }
+
+  func hideInIslandField(for server: DevServerPin) -> Binding<Bool> {
+    Binding(get: { self.hiddenInIsland.contains(server) }, set: { hidden in
+      if hidden {
+        self.hiddenInIsland.insert(server)
+      } else {
+        self.hiddenInIsland.remove(server)
+      }
+      Self.preferences.set(try? JSONEncoder().encode(self.hiddenInIsland), forKey:"hiddenIslandServers")
+      self.updateCompactServer()
+    })
   }
 
   func selectPin(project: String, branch: String) {
     let candidate = DevServerPin(project:project, branch:branch)
     pin = pin == candidate ? nil : candidate
     Self.preferences.set(pin.flatMap { try? JSONEncoder().encode($0) }, forKey:"islandServerPin")
-    pinStatus = pinnedServer?.status == "Running" ? "Ready" : "Stopped"
-    NotificationCenter.default.post(name:Self.activityChanged,object:nil)
-    monitorPin()
+    updateCompactServer()
   }
 
-  func monitorPin() {
-    if pin == nil { pinTask?.cancel(); pinTask = nil; return }
-    guard pinTask == nil else { return }
-    pinTask = Task {
+  func monitor(enabled: Bool) {
+    if !enabled { monitorTask?.cancel(); monitorTask = nil; return }
+    guard monitorTask == nil else { return }
+    monitorTask = Task {
       while !Task.isCancelled {
         await refresh()
-        try? await Task.sleep(for:.seconds(4))
+        try? await Task.sleep(for:.seconds(5))
       }
     }
   }
 
-  private func updatePin(portBusy: Bool) {
-    guard pin != nil else { return }
-    let next: String
-    switch pinnedServer?.status {
-    case "Running": next = "Ready"
-    case "Starting": next = "Starting"
-    default: next = portBusy ? "Port busy" : "Stopped"
-    }
-    if pinStatus != next {
-      pinStatus = next
+  private func updateCompactServer() {
+    let server = compactServer
+    let target = server.map { DevServerPin(project:$0.project, branch:$0.branch) }
+    let next = server.map(status) ?? "Stopped"
+    if compactStatus != next || compactTarget != target {
+      compactTarget = target
+      compactStatus = next
       NotificationCenter.default.post(name:Self.activityChanged,object:nil)
     }
   }
 
-  func activatePin() {
-    if let url = pinnedServer?.browserURL() {
+  func activateCompactServer() {
+    if let server = compactServer, health[server.id] == .ready, let url = browserURL(for:server) {
       NSWorkspace.shared.open(url)
-    } else if let server = pinnedServer, !server.log.isEmpty {
-      NSWorkspace.shared.open(URL(fileURLWithPath:server.log))
     } else {
       NotchService.shared.open(.devServers)
+      if let server = pinnedServer, !server.log.isEmpty {
+        Task { await showLog(server) }
+      }
     }
   }
+
+  func status(_ server: DevServer) -> String {
+    if server.status == "Exited" { return "Failed" }
+    guard server.status == "Running" else { return server.status }
+    guard browserURL(for:server) != nil else { return server.ports.count > 1 ? "Choose HTTP port" : "No HTTP port" }
+    guard healthURL(for: server) != nil else { return "Invalid health path" }
+    return (health[server.id] ?? .checking).title
+  }
+
+  func showLog(_ server: DevServer) async {
+    logServerID = server.id
+    logText = ""
+    let tail = await DevServerChecks.logTail(server.log)
+    if logServerID == server.id { logText = tail.isEmpty ? "The server log is empty." : tail }
+  }
+
+  private static func healthPathKey(_ project: String) -> String { "healthPath:" + project }
+
+  func healthPathField(for project: DevServerProject) -> Binding<String> {
+    let key = Self.healthPathKey(project.path)
+    return Binding(get: { Self.preferences.string(forKey: key) ?? "" }, set: { value in
+      Self.preferences.set(value.trimmingCharacters(in: .whitespacesAndNewlines), forKey: key)
+      self.objectWillChange.send()
+    })
+  }
+
+  private func healthURL(for server: DevServer) -> URL? {
+    let path = Self.preferences.string(forKey: Self.healthPathKey(server.project)) ?? ""
+    return browserURL(for:server, route:path.isEmpty ? "/" : path)
+  }
+
+  func browserURL(for server: DevServer, route: String = "/") -> URL? {
+    let ports = Self.preferences.dictionary(forKey:"branchPorts:" + server.project) as? [String:String]
+    let preferredPort = server.managed ? nil : ports?[server.branch].flatMap { Int($0) }
+    return server.browserURL(route:route, preferredPort:preferredPort)
+  }
+
+  private func refreshHealth() {
+    probeTask?.cancel()
+    let endpoints = inventory.servers.compactMap { server in healthURL(for: server).map { (server.id, $0) } }
+    let nextEndpoints = Dictionary(uniqueKeysWithValues:endpoints)
+    health = health.filter { nextEndpoints[$0.key] != nil && nextEndpoints[$0.key] == healthEndpoints[$0.key] }
+    healthEndpoints = nextEndpoints
+    updateCompactServer()
+    probeTask = Task {
+      await withTaskGroup(of: (String, DevServerChecks.Health).self) { group in
+        for (id, url) in endpoints {
+          group.addTask { (id, await DevServerChecks.probe(url)) }
+        }
+        for await (id, result) in group where !Task.isCancelled {
+          health[id] = result
+          updateCompactServer()
+        }
+      }
+    }
+  }
+
+  func captureComparison() async {
+    guard !capturing, let urls = comparisonURLs(comparisonRoute) else { return }
+    let branches = comparisonServers.map(\.branch)
+    capturing = true
+    defer { capturing = false }
+    do {
+      async let after = ComparisonCapture().capture(urls[0])
+      async let before = ComparisonCapture().capture(urls[1])
+      let image = try await ComparisonCapture.pair(before: before, after: after, base: branches[1], branch: branches[0])
+      let panel = NSSavePanel()
+      panel.allowedContentTypes = [.png]
+      panel.nameFieldStringValue = "Before - After.png"
+      guard panel.runModal() == .OK, let output = panel.url else { return }
+      guard let tiff = image.tiffRepresentation, let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else {
+        throw RadioError("Could not encode the comparison image.")
+      }
+      try png.write(to: output, options: .atomic)
+      NSWorkspace.shared.activateFileViewerSelecting([output])
+    } catch { message = error.localizedDescription }
+  }
+
+  var canCaptureComparison: Bool { comparisonURLs(comparisonRoute) != nil }
 
   var comparisonServers: [DevServer] {
     comparisonIDs.compactMap { id in inventory.servers.first { $0.id == id } }
   }
 
   private func comparisonURLs(_ route: String) -> [URL]? {
-    let urls = comparisonServers.compactMap { $0.browserURL(route:route) }
+    let urls = comparisonServers.compactMap { health[$0.id] == .ready ? browserURL(for:$0, route:route) : nil }
     return urls.count == 2 && urls[0].port != urls[1].port ? urls : nil
   }
 
-  func compare(_ project: DevServerProject) async {
+  func compare(_ project: DevServerProject, useActiveTab: Bool = false) async {
     guard !working, !selectedBranch.isEmpty else { return }
+    let browserPage: DevServerBrowserPage?
+    if useActiveTab {
+      do {
+        let page = try DevServerBrowserPage.current()
+        let branches = [selectedBranch, "main", "origin/main"]
+        guard let route = inventory.servers.lazy
+          .filter({ $0.project == project.path && branches.contains($0.branch) })
+          .compactMap({ page.route(on: self.browserURL(for:$0)) }).first else {
+          message = "Open a page on the selected branch or main in your browser."
+          return
+        }
+        comparisonRoute = route
+        browserPage = page
+      } catch {
+        message = error.localizedDescription
+        return
+      }
+    } else {
+      browserPage = nil
+    }
     let route = comparisonRoute.trimmingCharacters(in:.whitespacesAndNewlines)
     guard route.hasPrefix("/"), !route.hasPrefix("//"),
           let parts = URLComponents(string:route), parts.host == nil, parts.scheme == nil else {
@@ -154,6 +286,7 @@ struct DevServerPin: Codable, Equatable {
       inventory = try await DevServerBackend.call(args,as:DevServerInventory.self)
       comparisonIDs = inventory.comparison ?? []
       working = false
+      refreshHealth()
     } catch {
       message = error.localizedDescription
       working = false
@@ -163,18 +296,34 @@ struct DevServerPin: Codable, Equatable {
       for _ in 0..<30 {
         if Task.isCancelled { return }
         if let urls = comparisonURLs(route) {
-          urls.forEach { NSWorkspace.shared.open($0) }
+          if let browserPage,
+             let original = comparisonServers.firstIndex(where: { browserPage.route(on: browserURL(for:$0)) != nil }) {
+            let settings = NSWorkspace.OpenConfiguration()
+            do {
+              _ = try await NSWorkspace.shared.open([urls[1 - original]], withApplicationAt: browserPage.browser,
+                                                    configuration: settings)
+            } catch {
+              message = "Could not open the matching page in the browser. Use Open Both to try again."
+            }
+          } else if browserPage == nil {
+            urls.forEach { NSWorkspace.shared.open($0) }
+          } else {
+            message = "The original server changed. Use Open Both to open the updated comparison."
+          }
           return
         }
         await refresh()
         try? await Task.sleep(for:.seconds(1))
       }
-      if !Task.isCancelled { message = "Waiting for both branches on separate ports. Check their server logs." }
+      if !Task.isCancelled { message = "Waiting for both branches to answer HTTP. Check the health path and server logs." }
     }
   }
 
   func openComparisonBranch(_ server: DevServer) {
-    if let url = server.browserURL(route:comparisonRoute) { NSWorkspace.shared.open(url) }
+    if let url = browserURL(for:server, route:comparisonRoute) { NSWorkspace.shared.open(url) }
+  }
+  func openComparison() {
+    comparisonURLs(comparisonRoute)?.forEach { NSWorkspace.shared.open($0) }
   }
   @Published var inventory = DevServerInventory(projects:[],servers:[])
   @Published var message = ""
@@ -218,13 +367,19 @@ struct DevServerPin: Codable, Equatable {
       let trimmed = value.trimmingCharacters(in:.whitespacesAndNewlines)
       let key = "branchPorts:" + project.path
       var saved = Self.preferences.dictionary(forKey:key) as? [String:String] ?? [:]
+      let previous = saved[name]
       if trimmed.isEmpty {
         saved.removeValue(forKey:name)
       } else if trimmed.utf8.count <= 5, trimmed.utf8.allSatisfy({ (48...57).contains($0) }),
                 let number = Int(trimmed), (1...65535).contains(number) {
         saved[name] = trimmed
       } else { return }
+      guard saved[name] != previous else { return }
       Self.preferences.set(saved,forKey:key)
+      for server in self.inventory.servers where server.project == project.path && server.branch == name && !server.managed {
+        self.health.removeValue(forKey:server.id)
+      }
+      self.refreshHealth()
     })
   }
 
@@ -236,20 +391,17 @@ struct DevServerPin: Codable, Equatable {
     do {
       let card = expanded
       let cardToken = selection
-      let pinnedPort = pin.flatMap { pin in
-        (Self.preferences.dictionary(forKey:"branchPorts:" + pin.project) as? [String:String])?[pin.branch]
-      }
-      let updated = try await DevServerBackend.call(["list",card ?? "",pinnedPort ?? ""],as:DevServerInventory.self)
+      let updated = try await DevServerBackend.call(["list",card ?? ""],as:DevServerInventory.self)
       if revision == token {
         inventory = updated
-        updatePin(portBusy:updated.pinnedPortBusy == true)
+        refreshHealth()
         if selection == cardToken, let latest = updated.currentBranch { current = latest }
       }
     } catch {
       if revision == token {
         message = error.localizedDescription
-        if pin != nil, pinStatus != "Unavailable" {
-          pinStatus = "Unavailable"
+        if compactTarget != nil, compactStatus != "Unavailable" {
+          compactStatus = "Unavailable"
           NotificationCenter.default.post(name:Self.activityChanged,object:nil)
         }
       }
@@ -261,7 +413,10 @@ struct DevServerPin: Codable, Equatable {
     revision += 1
     message = ""
     defer { working = false }
-    do { inventory = try await DevServerBackend.call(args,as:DevServerInventory.self) }
+    do {
+      inventory = try await DevServerBackend.call(args,as:DevServerInventory.self)
+      refreshHealth()
+    }
     catch { message = error.localizedDescription }
   }
   func add() {
@@ -340,33 +495,72 @@ struct ServersView: View {
       Text(String(count)).monospacedDigit().font(.caption.bold()).foregroundStyle(secondary)
     }
   }
+  private func hideInIslandCheckbox(_ server: DevServerPin) -> some View {
+    Toggle("Hide in island", isOn:model.hideInIslandField(for:server))
+      .toggleStyle(.checkbox)
+      .controlSize(.small)
+      .font(.caption)
+      .fixedSize()
+      .help("Hide this branch’s status in the collapsed Dynamic Island.")
+      .accessibilityLabel("Hide \(server.name), \(server.branch) in island")
+  }
   private func row(_ server:DevServer, nested:Bool=false)->some View {
+    let displayPorts = model.browserURL(for:server)?.port.map { [$0] } ?? server.ports
+    return VStack(alignment: .leading, spacing: 0) {
     HStack(spacing:10){
-      Circle().fill(server.status=="Running" ? green : server.status=="Starting" ? Color.orange : secondary).frame(width:7,height:7)
+      Circle().fill(model.health[server.id] == .ready ? green : server.status == "Exited" ? Color.red : Color.orange).frame(width:7,height:7)
       VStack(alignment:.leading,spacing:3){
         Text(nested ? server.branch : server.name).font(.system(size:13,weight:.semibold)).lineLimit(1)
         if let target = server.port, !server.ports.isEmpty, !server.ports.contains(target) {
           Text("Expected :\(target)").font(.caption).foregroundStyle(.orange)
             .help("Check the start command if it uses a fixed port.")
         }
-        Text(nested ? server.status : server.branch).font(.system(size:11,design:.monospaced)).foregroundStyle(secondary).lineLimit(1)
+        Text(nested ? model.status(server) : server.branch).font(.system(size:11,design:.monospaced)).foregroundStyle(secondary).lineLimit(1)
       }.help(server.path)
       Spacer()
-      Text(server.ports.isEmpty ? server.status : server.ports.map { ":\($0)" }.joined(separator:" "))
-        .font(.system(size:11,weight:.medium,design:.monospaced)).foregroundStyle(server.ports.isEmpty ? secondary : green)
+      Text(model.status(server) + (displayPorts.isEmpty ? "" : " · " + displayPorts.map { ":\($0)" }.joined(separator:" ")))
+        .font(.system(size:11,weight:.medium,design:.monospaced))
+        .foregroundStyle(model.health[server.id] == .ready ? green :
+                         model.health[server.id] == .untrustedCertificate ? Color.orange : secondary)
         .padding(.horizontal,7).padding(.vertical,4).background(Color.white.opacity(0.05),in:Capsule())
+        .help(server.ports.count > 1 ? "Listening on ports " + server.ports.map(String.init).joined(separator:", ") : "")
+      hideInIslandCheckbox(DevServerPin(project:server.project, branch:server.branch))
       icon(model.pin == DevServerPin(project:server.project,branch:server.branch) ? "pin.fill" : "pin",
            "Pin \(server.branch) in the island") {
         model.selectPin(project:server.project,branch:server.branch)
       }
       if !server.log.isEmpty {
-        icon("doc.plaintext","Open server log") { NSWorkspace.shared.open(URL(fileURLWithPath:server.log)) }
+        icon("doc.plaintext","Show recent server log") {
+          if model.logServerID == server.id { model.logServerID = nil }
+          else { Task { await model.showLog(server) } }
+        }
       }
-      Button(server.status=="Exited" ? "Dismiss" : "Stop") {
-        Task { await model.perform([server.status=="Exited" ? "dismiss":"stop",server.id]) }
-      }.controlSize(.small).disabled(model.working)
-      .help("PID \(server.pid) · " + (server.managed ? "Started here" : "Detected on this Mac"))
+      if server.readOnly == true {
+        Image(systemName:"lock").foregroundStyle(secondary)
+          .help("Started as root. Stop it from the terminal that launched it.")
+          .accessibilityLabel("Started as root")
+      } else {
+        Button(server.status=="Exited" ? "Dismiss" : "Stop") {
+          Task { await model.perform([server.status=="Exited" ? "dismiss":"stop",server.id]) }
+        }.controlSize(.small).disabled(model.working)
+        .help("PID \(server.pid) · " + (server.managed ? "Started here" : "Detected on this Mac"))
+      }
     }.padding(.horizontal,12).padding(.vertical,8)
+    if model.logServerID == server.id {
+      VStack(alignment: .leading, spacing: 6) {
+        if case .failed(let detail) = model.health[server.id] {
+          Text(detail).font(.caption).foregroundStyle(.orange)
+        }
+        Text(model.logText).font(.system(.caption, design: .monospaced)).textSelection(.enabled).lineLimit(8)
+        HStack {
+          Button("Open full log") { NSWorkspace.shared.open(URL(fileURLWithPath: server.log)) }
+          if server.managed, model.inventory.projects.contains(where: { $0.path == server.project }) {
+            Button("Restart") { Task { await model.perform(["restart", server.id]) } }.disabled(model.working)
+          }
+        }.controlSize(.small)
+      }.padding([.horizontal, .bottom], 12)
+    }
+    }
   }
   private func card(_ project:DevServerProject)->some View {
     let open = model.expanded==project.path
@@ -375,6 +569,8 @@ struct ServersView: View {
     let occupied = model.inventory.servers.contains {
       $0.project == project.path && $0.branch == selected && $0.status != "Exited"
     }
+    let canCompare = !model.working && !selected.isEmpty && selected != "main" && selected != "origin/main"
+      && !model.command.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
     return VStack(alignment:.leading,spacing:0){
       HStack(spacing:4){
         Button { Task { await model.expand(project) } } label:{
@@ -424,7 +620,7 @@ struct ServersView: View {
               Text("Port").font(.caption.weight(.medium)).foregroundStyle(secondary)
               TextField("Auto",text:port).textFieldStyle(.roundedBorder).font(.system(size:12,design:.monospaced))
                 .disabled(selected.isEmpty)
-                .accessibilityLabel("Port").help("Saved for this branch. Leave empty to pick a free port on each start.")
+                .accessibilityLabel("Port").help("Set a port to start or monitor this branch. Auto picks a free port on start.")
             }.frame(width:60)
             Button {
               let args = ["start",project.path,model.branch,model.command,port.wrappedValue,selected]
@@ -433,11 +629,20 @@ struct ServersView: View {
             .buttonStyle(.borderedProminent).tint(green).foregroundStyle(.black)
             .disabled(model.working || selected.isEmpty || occupied || model.command.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
           }
+          TextField("Health path (default /)", text: model.healthPathField(for: project))
+            .textFieldStyle(.roundedBorder).accessibilityLabel("HTTP health path")
+            .help("A local path that should respond when this project is ready, such as /health.")
+          if !selected.isEmpty {
+            hideInIslandCheckbox(DevServerPin(project:project.path, branch:selected))
+          }
           HStack {
             TextField("Route", text:$model.comparisonRoute).textFieldStyle(.roundedBorder)
               .accessibilityLabel("Comparison route")
             Button("Compare with main") { Task { await model.compare(project) } }
-              .disabled(model.working || selected.isEmpty || selected == "main" || model.command.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+              .disabled(!canCompare)
+            Button("Same Page") { Task { await model.compare(project, useActiveTab: true) } }
+              .disabled(!canCompare)
+              .help("Open the active browser route on the other branch.")
             icon(model.pin == DevServerPin(project:project.path,branch:selected) ? "pin.fill":"pin",
                  "Pin selected branch in the island") {
               model.selectPin(project:project.path,branch:selected)
@@ -445,10 +650,14 @@ struct ServersView: View {
           }
           if model.comparisonServers.first?.project == project.path {
             HStack {
+              Button("Open Both") { model.openComparison() }.disabled(!model.canCaptureComparison)
               ForEach(model.comparisonServers) { server in
                 Button("Open " + server.branch) { model.openComparisonBranch(server) }
-                  .disabled(server.browserURL(route:model.comparisonRoute) == nil)
+                  .disabled(model.health[server.id] != .ready || model.browserURL(for:server, route:model.comparisonRoute) == nil)
               }
+              Button(model.capturing ? "Capturing…" : "Capture both") {
+                Task { await model.captureComparison() }
+              }.disabled(!model.canCaptureComparison || model.capturing)
             }
           }
         }.padding(12)

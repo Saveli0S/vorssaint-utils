@@ -12,6 +12,9 @@ if let command = SettingsBackupSupport.command(in: CommandLine.arguments) {
 SuperKeyMappingGuard.runIfRequestedAndExit()
 Defaults.register()
 #if VORSSAINT_INTEGRATED
+if let command = CommandLine.arguments.dropFirst().first, ["--watch-build", "--report-build"].contains(command) {
+    AgentBuildInbox.runAndExit(Array(CommandLine.arguments.dropFirst(2)), reporting: command == "--report-build")
+}
 if CommandLine.arguments.contains("--integrated-smoke-test") {
     MainActor.assumeIsolated { IntegratedSmokeTest.runAndExit() }
 }

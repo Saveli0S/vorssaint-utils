@@ -7,12 +7,12 @@ import Security
 @MainActor final class SpotifyAccount: ObservableObject {
   static let shared = SpotifyAccount()
   static let callback = "http://127.0.0.1:48763/callback"
-  private static let key: [String:Any] = [
+  private nonisolated static var key: [String:Any] { [
     kSecClass as String:kSecClassGenericPassword,
     kSecAttrService as String:"RadioAfter.SpotifyUser",
     kSecAttrAccount as String:"pkce"
-  ]
-  private struct Grant: Codable { let client, refresh: String }
+  ] }
+  private struct Grant: Codable, Sendable { let client, refresh: String }
   private struct Tokens: Decodable {
     let access_token: String
     let refresh_token: String?
@@ -22,6 +22,7 @@ import Security
   @Published private(set) var connecting = false
   @Published var status = ""
   private var grant: Grant?
+  private var storedGrant: Task<Grant?, Never>?
   private var access = ""
   private var expiry = Date.distantPast
   private var renewal: Task<String,Error>?
@@ -29,13 +30,36 @@ import Security
   private var timeout: Task<Void,Never>?
   private var pending: CheckedContinuation<String,Error>?
   init() {
-    var q = Self.key; q[kSecReturnData as String] = true
-    var object: CFTypeRef?
-    if SecItemCopyMatching(q as CFDictionary,&object)==errSecSuccess, let data=object as? Data {
-      grant=try? JSONDecoder().decode(Grant.self,from:data)
-      connected=grant != nil
+    storedGrant = Task.detached { Self.readStoredGrant() }
+    Task { await restoreStoredGrant() }
+  }
+
+  private nonisolated static func readStoredGrant() -> Grant? {
+    var query = Self.key
+    query[kSecReturnData as String] = true
+    var item: CFTypeRef?
+    guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else {
+      return nil
+    }
+    return try? JSONDecoder().decode(Grant.self, from: data)
+  }
+
+  private func restoreStoredGrant() async {
+    guard let storedGrant else { return }
+    let saved = await storedGrant.value
+    guard self.storedGrant != nil else { return }
+    self.storedGrant = nil
+    if grant == nil {
+      grant = saved
+      connected = saved != nil
     }
   }
+
+  func readyForPlayback() async -> Bool {
+    await restoreStoredGrant()
+    return connected
+  }
+
   static func encoded(_ data:Data)->String {
     data.base64EncodedString().replacingOccurrences(of:"+",with:"-").replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"=",with:"")
   }
@@ -123,6 +147,7 @@ import Security
     }
   }
   func token() async throws -> String {
+    await restoreStoredGrant()
     if expiry>Date(), !access.isEmpty {return access}
     if let renewal {return try await renewal.value}
     guard let g=grant else {throw RadioError("Connect Spotify in Settings to use Liked Songs and Continuous Radio.")}

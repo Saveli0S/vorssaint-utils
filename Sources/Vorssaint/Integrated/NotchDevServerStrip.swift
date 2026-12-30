@@ -6,15 +6,16 @@ struct NotchDevServerStrip: View {
     @ObservedObject private var model = ServerModel.shared
 
     private var tint: Color {
-        switch model.pinStatus {
+        switch model.compactStatus {
         case "Ready": return .mint
-        case "Starting", "Port busy": return .orange
+        case "Starting", "Watching files", "Checking HTTP", "HTTP unavailable", "Port busy", "No HTTP port", "Invalid health path": return .orange
+        case "Failed": return .red
         default: return .secondary
         }
     }
 
     var body: some View {
-        Button(action: model.activatePin) {
+        Button(action: model.activateCompactServer) {
             if let geometry {
                 let wing = geometry.compactActivityWingWidth
                 let height = geometry.compactActivityContentHeight
@@ -31,8 +32,8 @@ struct NotchDevServerStrip: View {
         .buttonStyle(.plain)
         .foregroundStyle(tint)
         .accessibilityLabel("Dev Server")
-        .accessibilityValue([model.pin?.name, model.pin?.branch, model.pinStatus].compactMap { $0 }.joined(separator: ", "))
-        .help([model.pin?.name, model.pin?.branch, model.pinStatus].compactMap { $0 }.joined(separator: " · "))
+        .accessibilityValue([model.compactTarget?.name, model.compactTarget?.branch, model.compactStatus].compactMap { $0 }.joined(separator: ", "))
+        .help([model.compactTarget?.name, model.compactTarget?.branch, model.compactStatus].compactMap { $0 }.joined(separator: " · "))
     }
 
     private var symbol: some View {
@@ -40,7 +41,7 @@ struct NotchDevServerStrip: View {
     }
 
     private var status: some View {
-        Text(model.pinStatus).font(.system(size: 11, weight: .semibold))
+        Text(model.compactStatus).font(.system(size: 11, weight: .semibold))
             .lineLimit(1)
             .minimumScaleFactor(0.65)
     }

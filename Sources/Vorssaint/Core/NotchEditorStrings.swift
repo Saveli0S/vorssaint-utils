@@ -96,6 +96,7 @@ struct NotchEditorStrings {
         case .watch: return watchSummary
         case .radioAfter: return "Spotify playback and radio recommendations."
         case .devServers: return "Development servers and Git worktrees."
+        case .buildWatch: return "Track a GitLab merge request or Jenkins run."
         }
     }
 }

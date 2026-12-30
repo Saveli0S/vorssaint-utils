@@ -2,6 +2,7 @@
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,10 @@ os.environ["LC_ALL"] = "C"
 os.environ["PATH"] = os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin"
 DEV = re.compile(r"(?:^|[/\s])(?:vite|next(?:-server)?|nuxt|astro|webpack-dev-server|react-scripts|vue-cli-service|parcel|nodemon|live-server|http-server|uvicorn|gunicorn)(?:\b|/)|\b(?:webpack serve|flask run|manage\.py runserver|rails (?:s|server)|artisan serve|ng serve|http\.server|spring-boot:run|quarkus:dev)\b", re.I)
 RUNTIME = re.compile(r"^(node|bun|deno|tsx|python[\d.]*|ruby)$", re.I)
+LOCAL_SCRIPT = re.compile(r"(?:^|[/\s])(?:dev[-_.]?server|server|app|index|main)\.(?:[cm]?[jt]s|py|rb)(?:\s|$)", re.I)
+DEV_INTENT = re.compile(r"(?:^|\s)--(?:dev|watch)(?:\s|$)|(?:^|[/\s])(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:dev|start:dev|serve)(?:\s|$)")
+WEBPACK_WATCH = re.compile(r"^(?:(?:\S*/)?(?:node|npm(?: exec)?|npx)\s+)?(?:\S*/)?webpack(?:\.js)?(?:\s+\S+)*\s+--watch(?:\s|$)")
+DC_LAUNCHER = re.compile(r"^(?:\S*/)?node\s+(?:\S*/)?start\.js(?:\s+\S+)*\s+--startWidget(?:\s|$)")
 
 
 def output(args, cwd=None, check=True):
@@ -81,12 +86,13 @@ def default_command(root):
     return ""
 
 
-def process_table():
+def process_table(uid=None):
+    uid = os.getuid() if uid is None else uid
     data = output(["/bin/ps","-axww","-o","pid=,ppid=,pgid=,uid=,stat=,lstart=,command="])
     result = {}
     for line in data.splitlines():
         cols = line.split(None,10)
-        if len(cols) == 11 and int(cols[3]) == os.getuid() and not cols[4].startswith("Z"):
+        if len(cols) == 11 and int(cols[3]) == uid and not cols[4].startswith("Z"):
             pid, parent, group = map(int,cols[:3])
             result[pid] = (parent,group," ".join(cols[5:10]),cols[10])
     return result
@@ -119,6 +125,115 @@ def cwds(pids):
     return dirs
 
 
+def dc_https_listeners():
+    # lsof cannot inspect another user's file descriptors. macOS netstat can report
+    # the PID of a loopback listener without running the app with elevated access.
+    data = output(["/usr/sbin/netstat","-anv","-p","tcp"],check=False)
+    column = None
+    pids = set()
+    for line in data.splitlines():
+        fields = line.split()
+        if "process:pid" in fields and fields[0] == "Proto":
+            # The header's Local Address and Foreign Address occupy one field each in a row.
+            column = fields.index("process:pid") - 2
+        elif column is not None and len(fields) > max(column, 5) and fields[0] in {"tcp4", "tcp6"}:
+            if fields[5] == "LISTEN" and fields[3] in {"127.0.0.1.443", "::1.443"}:
+                match = re.fullmatch(r"[^:]+:(\d+)",fields[column])
+                if match:
+                    pids.add(int(match[1]))
+    return pids if column is not None else None
+
+
+def dc_https_reachable():
+    for host in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((host, 443), timeout=0.25):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def privileged_dc_rows(known, sockets):
+    if not known or os.getuid() == 0:
+        return []
+    root_processes = process_table(0)
+    launchers = {}
+    for pid, proc in root_processes.items():
+        wrapper = re.fullmatch(
+            r"(?:\S*/)?node (/.+)/node_modules/\.bin/cross-env .*\bBUILD_PRISM=true node start\.js --startWidget\s*",
+            proc[3],
+        )
+        if wrapper and (checkout := known.get(wrapper[1])):
+            launchers[pid] = (wrapper[1], checkout)
+    if not launchers:
+        return []
+
+    listeners = dc_https_listeners()
+    candidates = listeners if listeners is not None else {
+        pid for pid, proc in root_processes.items() if proc[3].strip() == "webpack"
+    }
+    rows = []
+    for pid in sorted(candidates):
+        proc = root_processes.get(pid)
+        if not proc:
+            continue
+        parent = root_processes.get(proc[0])
+        if not any("webpack-dev-server" in item[3] for item in (proc, parent) if item):
+            continue
+        ancestor = proc[0]
+        for _ in range(16):
+            entry = root_processes.get(ancestor)
+            if not entry or entry[1] != proc[1]:
+                break
+            if ancestor in launchers:
+                root, (project, branch) = launchers[ancestor]
+                rows.append(dict(id=digest(f"{pid}:{proc[2]}:{root}"), project=project["path"], path=root,
+                                 branch=branch, pid=pid, stamp=proc[2], ports=[443], scheme="https",
+                                 status="Running", managed=False, readOnly=True, log=""))
+                break
+            ancestor = entry[0]
+    if listeners is not None:
+        return rows
+    # The GUI process may receive no TCP inventory. In that case require a
+    # single matching legacy DC process and independently check the expected port.
+    if len(rows) == 1 and not any(443 in sock["ports"] for sock in sockets.values()) and dc_https_reachable():
+        return rows
+    return []
+
+
+def http_endpoint(port):
+    for scheme, connection in (("http", http.client.HTTPConnection), ("https", http.client.HTTPSConnection)):
+        client = connection("localhost", port, timeout=0.25)
+        try:
+            client.request("GET", "/", headers={"Accept": "text/html, */*;q=0.8"})
+            with client.getresponse() as response:
+                # Vite's WebSocket-only listener replies 426 to a normal request.
+                if response.status == 426 or response.status == 101:
+                    return None
+                mime = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
+                page = 200 <= response.status < 300 and mime in {"text/html", "application/xhtml+xml"}
+                return port, scheme, page
+        except (OSError, http.client.HTTPException):
+            continue
+        finally:
+            client.close()
+    return None
+
+
+def application_endpoint(endpoints):
+    pages = [endpoint for endpoint in endpoints if endpoint[2]]
+    choices = pages or endpoints
+    return (choices[0][0], choices[0][1]) if len(choices) == 1 else (None, None)
+
+
+def started_at(stamp):
+    try:
+        return int(time.mktime(time.strptime(stamp, "%a %b %d %H:%M:%S %Y")))
+    except ValueError:
+        return None
+
+
 def inventory(state):
     processes = process_table()
     sockets = listeners()
@@ -144,8 +259,14 @@ def inventory(state):
             continue
         if DEV.search(cmd) or RUNTIME.match(sock["name"]):
             candidates[pid] = sock
+
+    watch_pids = {pid for pid,proc in processes.items() if WEBPACK_WATCH.search(proc[3])}
+    # webpack can replace its process title with just "webpack".
+    watch_pids |= {pid for pid,proc in processes.items() if proc[0] in watch_pids and proc[3].strip()=="webpack"}
+    watch_pids -= {processes[pid][0] for pid in watch_pids}
+    watch_pids = {pid for pid in watch_pids if processes[pid][1] not in groups}
     ancestry = {}
-    for pid in candidates:
+    for pid in candidates.keys() | watch_pids:
         path = []
         parent = pid
         while parent in processes and parent not in path and len(path)<16:
@@ -158,7 +279,22 @@ def inventory(state):
         if (Path(project["path"])/".git").exists():
             for branch, path in trees(project["path"]).items():
                 known[path] = (project,branch)
+
+    def known_checkout(chain):
+        return next(((d,val) for p in chain for d,val in known.items()
+                     if dirs.get(p) and (dirs[p]==d or dirs[p].startswith(d+"/"))),None)
+
+    def dc_launcher(pid):
+        return next((p for p in ancestry[pid] if DC_LAUNCHER.search(processes[p][3])),None)
+
+    watchers = {pid: match for pid in sorted(watch_pids) if (match := known_checkout([pid]))}
+    proxies = {launcher for pid in watchers if (launcher := dc_launcher(pid)) is not None}
+    serving = set()
+    endpoint_cache = {}
+    git_roots = {}
     for pid,sock in candidates.items():
+        if pid in proxies or pid in watchers:
+            continue
         cwd = dirs.get(pid)
         if not cwd or not Path(cwd).is_dir():
             continue
@@ -166,20 +302,50 @@ def inventory(state):
         # Prefer the caller's registered checkout when a script launches from a sibling project.
         chain = ancestry[pid]
         dc_callers = [p for p in chain if re.search(r"\bstart:dc\b|--startWidget\b|webpack --watch",processes[p][3])]
-        match = next(((d,val) for p in dc_callers + chain for d,val in known.items()
-                      if dirs.get(p) and (dirs[p]==d or dirs[p].startswith(d+"/"))),None)
-        lineage = [processes[p][3] for p in ancestry[pid]]
-        framework = any(DEV.search(command) for command in lineage[:5])
-        local_script = re.search(r"(?:^|[/\s])(?:dev[-_.]?server|server|app|index|main)\.(?:[cm]?[jt]s|py|rb)(?:\s|$)",proc[3],re.I)
-        if not framework and not (match and local_script and RUNTIME.match(sock["name"])):
+        match = known_checkout(dc_callers + chain)
+        lineage = [processes[p][3] for p in chain[:5]]
+        framework = any(DEV.search(command) for command in lineage)
+        dev_intent = any(DEV_INTENT.search(command) for command in lineage)
+        local_script = LOCAL_SCRIPT.search(proc[3]) and RUNTIME.match(sock["name"])
+        # Some webpack launchers replace their own command line with just the title.
+        renamed_webpack = proc[3].strip() == "webpack"
+        dev_launcher = (renamed_webpack and dev_intent) or (local_script and (match or dev_intent))
+        if not (framework or dev_launcher):
             continue
-        root = match[0] if match else git(cwd,"rev-parse","--show-toplevel",check=False) or cwd
+        if not match and cwd not in git_roots:
+            git_roots[cwd] = git(cwd,"rev-parse","--show-toplevel",check=False)
+        if not match and not framework and not git_roots[cwd]:
+            continue
+        root = match[0] if match else git_roots[cwd] or cwd
         project = match[1][0]["path"] if match else root
         branch = match[1][1] if match else branch_at(root)
         stamp = proc[2]
+        ports = sorted(sock["ports"])
+        port, scheme = None, None
+        must_verify_http = renamed_webpack or (not match and not framework)
+        if len(ports) > 1 or must_verify_http:
+            endpoints = []
+            for candidate in ports:
+                if candidate not in endpoint_cache:
+                    endpoint_cache[candidate] = http_endpoint(candidate)
+                if endpoint := endpoint_cache[candidate]:
+                    endpoints.append(endpoint)
+            if not endpoints and must_verify_http:
+                continue
+            port, scheme = application_endpoint(endpoints)
         rows.append(dict(id=digest(f"{pid}:{stamp}:{cwd}"), project=project, path=root, branch=branch,
-                         pid=pid, stamp=stamp, ports=sorted(sock["ports"]), status="Running", managed=False, log=""))
-    return rows
+                         pid=pid, stamp=stamp, startedAt=started_at(stamp), ports=ports, port=port, scheme=scheme, status="Running",
+                         managed=False, log=""))
+        serving.add(dc_launcher(pid))
+
+    for pid,(root,(project,branch)) in watchers.items():
+        launcher = dc_launcher(pid)
+        if launcher is not None and launcher in serving:
+            continue
+        stamp = processes[pid][2]
+        rows.append(dict(id=digest(f"{pid}:{stamp}:{dirs[pid]}"), project=project["path"], path=root,
+                         branch=branch, pid=pid, stamp=stamp, ports=[], status="Watching files", managed=False, log=""))
+    return rows + privileged_dc_rows(known, sockets)
 
 
 def checkout(root, branch):
@@ -227,8 +393,10 @@ def parse_port(raw):
     return int(value)
 
 
-def available(port, used):
+def available(port, used, reuse=False):
     if port in used:
+        return False
+    if reuse and any(port in row["ports"] for row in listeners().values()):
         return False
     try:
         with contextlib.ExitStack() as stack:
@@ -236,15 +404,24 @@ def available(port, used):
                 sock = stack.enter_context(socket.socket(family))
                 if family == socket.AF_INET6:
                     sock.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1)
+                if reuse:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind((address,port))
+            if reuse:
+                # A recently closed HTTP connection can leave TIME_WAIT
+                # sockets. Probe the actual loopback address as well.
+                for family, address in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")]:
+                    with socket.socket(family) as sock:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        sock.bind((address, port))
         return True
     except OSError:
         return False
 
 
-def select_port(requested, used, first):
+def select_port(requested, used, first, reuse=False):
     if requested is not None:
-        if not available(requested,used):
+        if not available(requested,used,reuse):
             raise ValueError(f"Port {requested} is in use or unavailable. Choose another port or use Auto.")
         return requested
     for port in range(first,first+2000):
@@ -253,7 +430,7 @@ def select_port(requested, used, first):
     raise ValueError("No available development port.")
 
 
-def launch(state, project, branch, cmd, raw_port="", expected_branch=None):
+def launch(state, project, branch, cmd, raw_port="", expected_branch=None, reuse=False):
     root = project["path"]
     if not cmd.strip():
         raise ValueError("Enter a start command for this project.")
@@ -261,7 +438,7 @@ def launch(state, project, branch, cmd, raw_port="", expected_branch=None):
     rows = inventory(state)
     used = {p for row in rows if row["status"]!="Exited" for p in row["ports"] + ([row["port"]] if row.get("port") else [])}
     if requested is not None:
-        select_port(requested,used,5173)
+        select_port(requested,used,5173,reuse)
     path = checkout(root,branch) if branch else Path(root)
     branch = branch_at(path)
     if expected_branch and branch != expected_branch:
@@ -271,7 +448,7 @@ def launch(state, project, branch, cmd, raw_port="", expected_branch=None):
     dc = bool(re.search(r"\bstart:dc\b",cmd)) and (path/"scripts/dc-dev-port.js").is_file()
     if "start:dc" in cmd and Path(root).name=="prism-ui" and not dc:
         raise ValueError("This branch does not support isolated DC ports. Choose a different start command.")
-    port = select_port(requested,used,8443 if dc else 5173)
+    port = select_port(requested,used,8443 if dc else 5173,reuse)
     env = dict(os.environ, PORT=str(port), HOST="127.0.0.1")
     pkg = package(path)
     pm = manager(path,pkg)
@@ -331,7 +508,7 @@ def launch(state, project, branch, cmd, raw_port="", expected_branch=None):
     logs.mkdir(exist_ok=True)
     log = logs/(ident+".log")
     run = dict(id=ident,project=root,path=str(path),branch=branch,port=port,log=str(log),
-               scheme="https" if dc else "http")
+               scheme="https" if dc else "http", command=cmd)
     with log.open("wb") as f:
         child = subprocess.Popen(["/bin/zsh","-c",script],cwd=path,env=env,start_new_session=True,
                                  stdin=subprocess.DEVNULL,stdout=f,stderr=subprocess.STDOUT)
@@ -350,11 +527,13 @@ def launch(state, project, branch, cmd, raw_port="", expected_branch=None):
         raise
 
 
-def stop(state, ident):
+def stop(state, ident, forget=True):
     rows = inventory(state)
     row = next((r for r in rows if r["id"]==ident),None)
     if not row or row["status"]=="Exited":
         raise ValueError("Server has already exited. Refresh the list.")
+    if row.get("readOnly"):
+        raise ValueError("This server was started as root. Stop it from the terminal that launched it.")
     pid = row["pid"]
     table = process_table()
     if pid not in table or table[pid][2]!=row["stamp"] or (row["managed"] and table[pid][1]!=pid):
@@ -371,8 +550,9 @@ def stop(state, ident):
         else:
             done = pid not in table or table[pid][2]!=row["stamp"]
         if done:
-            state["runs"] = [r for r in state["runs"] if r["id"]!=ident]
-            persist(state)
+            if forget:
+                state["runs"] = [r for r in state["runs"] if r["id"]!=ident]
+                persist(state)
             return
     raise ValueError("The process is still stopping. Check its status or log.")
 
@@ -447,6 +627,21 @@ def handle(action, args):
                 comparison = compare(state, project, args[1], args[2], args[3], args[4])
             else:
                 launch(state,project,args[1].strip(),args[2],*args[3:5])
+        elif action=="restart":
+            run = next((item for item in state["runs"] if item["id"] == args[0]), None)
+            project = next((item for item in projects if run and item["path"] == run["project"]), None)
+            if not run or not project:
+                raise ValueError("Only servers started here for a registered project can be restarted.")
+            if branch_at(run["path"]) != run["branch"]:
+                raise ValueError("The checkout changed branches. Start the intended branch from Projects.")
+            command = run.get("command") or project["command"]
+            if not command.strip():
+                raise ValueError("Set a start command for this project first.")
+            row = next((row for row in inventory(state) if row["id"] == run["id"]), None)
+            if row and row["status"] != "Exited":
+                stop(state, run["id"], forget=False)
+            ref = "" if run["path"] == project["path"] else run["branch"]
+            launch(state, project, ref, command, str(run["port"]), run["branch"], reuse=True)
         elif action=="stop":
             stop(state,args[0])
         elif action=="dismiss":

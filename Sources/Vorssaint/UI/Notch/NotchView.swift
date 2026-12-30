@@ -191,7 +191,7 @@ struct NotchView: View {
                                             NotchActivityCombination(primary: activity, companion: $0)
                                         },
                                         columns: layout.columns, language: l10n.language,
-                                        select: service.selectCompactActivity, combine: service.selectCompactCombination)
+                                        select: selectCompactActivityFromPicker, combine: service.selectCompactCombination)
                         .padding(.horizontal, NotchActivityPickerLayout.horizontalInset)
                         .padding(.vertical, NotchActivityPickerLayout.verticalInset)
                 }
@@ -235,6 +235,7 @@ struct NotchView: View {
             switch activity {
             case .timer: NotchCapsuleTimerStrip(service: service, size: size)
             case .devServer: NotchDevServerStrip(size:size)
+            case .buildWatch: NotchBuildWatchStrip(size: size)
             case .watch: NotchCapsuleWatchStrip(service: service, size: size)
             case .downloads: NotchCapsuleDownloadStrip(service: service, size: size)
             case .agents: NotchCapsuleAgentStrip(service: service, size: size)
@@ -250,6 +251,7 @@ struct NotchView: View {
             switch activity {
             case .timer: NotchTimerStrip(service: service, displayGeometry: geometry)
             case .devServer: NotchDevServerStrip(geometry:geometry)
+            case .buildWatch: NotchBuildWatchStrip(geometry: geometry)
             case .watch: NotchWatchStrip(service: service, displayGeometry: geometry)
             case .downloads: NotchDownloadStrip(service: service, displayGeometry: geometry)
             case .agents: NotchAgentStrip(service: service, displayGeometry: geometry)
@@ -527,6 +529,19 @@ struct NotchView: View {
         return notice
     }
 
+    private func selectCompactActivityFromPicker(_ activity: NotchCompactActivity) {
+        service.selectCompactActivity(activity)
+        switch activity {
+        case .agents:
+            service.open(.agents)
+        case .buildWatch:
+            BuildWatchModel.shared.requestCredentials()
+            service.open(.buildWatch)
+        default:
+            break
+        }
+    }
+
     private var navigationTitle: String {
         let destination = service.reopeningDestination
         return destination.appPanel || destination.sections
@@ -603,6 +618,7 @@ struct NotchView: View {
             case .watch: NotchWatchView(size: pageSize)
             case .radioAfter: IntegratedRadioPage()
             case .devServers: IntegratedServersPage()
+            case .buildWatch: BuildWatchView()
             }
         }
     }
@@ -840,6 +856,7 @@ extension NotchModule: PanelOrderItem {
         case .watch: return FeatureStrings.notchWatch(language).title
         case .radioAfter: return "Radio After"
         case .devServers: return "Dev Servers"
+        case .buildWatch: return "Build Watch"
         }
     }
 }

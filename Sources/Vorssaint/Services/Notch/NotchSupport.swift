@@ -7,7 +7,7 @@ import Foundation
 import CoreGraphics
 
 enum NotchModule: String, CaseIterable, Identifiable {
-    case controls, mixer, music, clipboard, captures, files, system, tools, calendar, notifications, timer, camera, downloads, scratchpad, agents, watch, radioAfter, devServers
+    case controls, mixer, music, clipboard, captures, files, system, tools, calendar, notifications, timer, camera, downloads, scratchpad, agents, watch, radioAfter, devServers, buildWatch
     var id: String { rawValue }
 
     var symbol: String {
@@ -32,6 +32,7 @@ enum NotchModule: String, CaseIterable, Identifiable {
         case .agents: return "sparkles"
         case .radioAfter: return "dot.radiowaves.left.and.right"
         case .devServers: return "server.rack"
+        case .buildWatch: return "checkmark.seal"
         case .watch: return "eye"
         }
     }
@@ -56,6 +57,7 @@ enum NotchModule: String, CaseIterable, Identifiable {
         case .agents: return "g"
         case .radioAfter: return "h"
         case .devServers: return "e"
+        case .buildWatch: return "u"
         case .watch: return "o"
         }
     }
@@ -63,6 +65,12 @@ enum NotchModule: String, CaseIterable, Identifiable {
     func isAvailable(in defaults: UserDefaults = .standard) -> Bool {
         switch self {
         case .controls, .music, .radioAfter, .devServers: return true
+        case .buildWatch:
+            #if VORSSAINT_INTEGRATED
+            return true
+            #else
+            return false
+            #endif
         case .timer: return AppFeature.notchTimer.isAvailable(in: defaults)
         case .camera: return AppFeature.cameraPreview.isAvailable(in: defaults)
         case .downloads: return AppFeature.notchDownloads.isAvailable(in: defaults)
@@ -264,6 +272,7 @@ struct NotchBand: Equatable {
 /// Shared measurements keep the window's content budget and its SwiftUI
 /// layout in agreement, including small screens and custom sizes.
 enum NotchLayout {
+    static let buildWatchDismissWidth: CGFloat = 24
     static let shoulder: CGFloat = 14
     static let horizontalInset: CGFloat = 28
     static let headerHeight: CGFloat = 36
@@ -822,7 +831,7 @@ enum NotchMusicStripLayout {
 }
 
 enum NotchCompactActivity: String, Identifiable {
-    case timer, watch, downloads, agents, calendar, music, keepAwake, devServer
+    case timer, watch, downloads, agents, calendar, music, keepAwake, devServer, buildWatch
 
     var id: String { rawValue }
 
@@ -835,6 +844,7 @@ enum NotchCompactActivity: String, Identifiable {
         case .calendar: return FeatureStrings.notchCalendar(language).title
         case .music: return FeatureStrings.notch(language).music
         case .devServer: return "Dev Server"
+        case .buildWatch: return "Build Watch"
         case .keepAwake: return Strings.localized(language).keepAwakeTitle
         }
     }
@@ -849,6 +859,7 @@ enum NotchCompactActivity: String, Identifiable {
         case .calendar: return .calendar
         case .music: return .music
         case .devServer: return .devServers
+        case .buildWatch: return .buildWatch
         case .keepAwake: return .controls
         }
     }
@@ -912,20 +923,24 @@ final class NotchMirrorModel: ObservableObject {
 struct NotchActivitySelection {
     private(set) var preferred: NotchCompactActivity?
     private(set) var companion: NotchCompactActivity?
+    private(set) var userSelected = false
 
     /// `companions` are the pairs `activity` supports now.
     mutating func select(_ activity: NotchCompactActivity, companion: NotchCompactActivity? = nil,
-                         available: [NotchCompactActivity], companions: [NotchCompactActivity] = []) {
-        guard available.contains(activity) else { return }
+                         available: [NotchCompactActivity], companions: [NotchCompactActivity] = [],
+                         automatic: Bool = false) {
+        guard (!automatic || !userSelected), available.contains(activity) else { return }
         if let companion, !companions.contains(companion) { return }
         preferred = activity
         self.companion = companion
+        userSelected = !automatic
     }
 
     mutating func reconcile(available: [NotchCompactActivity]) {
         guard available.isEmpty else { return }
         preferred = nil
         companion = nil
+        userSelected = false
     }
 
     /// The chosen pair's companion while it is there to pair with.
@@ -1192,10 +1207,10 @@ enum NotchCapsuleLayout {
 
     /// A watched area: its eye, then what it reads now, or a spinner until
     /// the first reading.
-    static func watchSurface(reading: String, thumbnail: Bool, geometry: NotchGeometry) -> CGSize {
+    static func watchSurface(reading: String, thumbnail: Bool, geometry: NotchGeometry, accessoryWidth: CGFloat = 0) -> CGSize {
         let right = thumbnail ? NotchWatchSupport.thumbnailWidth
             : reading.isEmpty ? spinnerWidth : width(reading, font: levelFont)
-        return surface(content: symbolWidth + spacing + right, maximum: Maximum.activity, geometry: geometry)
+        return surface(content: symbolWidth + spacing + right + accessoryWidth, maximum: Maximum.activity, geometry: geometry)
     }
 
     /// Screen capture controls folded while an area is chosen: the tool and a chevron.
@@ -1859,7 +1874,7 @@ enum NotchSupport {
         let stored = (defaults.string(forKey: DefaultsKey.notchModuleOrder) ?? "")
             .split(separator: ",").compactMap { NotchModule(rawValue: String($0)) }
         #if VORSSAINT_INTEGRATED
-        let defaultOrder: [NotchModule] = [.controls, .radioAfter, .devServers]
+        let defaultOrder: [NotchModule] = [.controls, .radioAfter, .devServers, .buildWatch]
         #else
         let defaultOrder: [NotchModule] = []
         #endif
@@ -2801,7 +2816,7 @@ struct NotchGeometry: Equatable {
             case .radioAfter, .devServers:
                 contentHeight = pageBudget
             // Lists and previews fill the chosen content budget.
-            case .mixer, .calendar, .clipboard, .captures, .files, .notifications, .downloads, .camera, .scratchpad, .watch:
+            case .mixer, .calendar, .clipboard, .captures, .files, .notifications, .downloads, .camera, .scratchpad, .watch, .buildWatch:
                 contentHeight = budget
             }
         }

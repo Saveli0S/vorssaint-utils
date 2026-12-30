@@ -1699,6 +1699,17 @@ enum NotchTests {
         selection.reconcile(available: [.timer, .agents, .music])
         suite.expect(selection.current(available: [.timer, .agents, .music]) == .music,
                      "starting another activity does not steal an explicit choice")
+        let ciActivities: [NotchCompactActivity] = [.buildWatch, .agents]
+        var ciSelection = NotchActivitySelection()
+        ciSelection.select(.buildWatch, available: ciActivities, automatic: true)
+        ciSelection.select(.agents, available: ciActivities)
+        ciSelection.select(.buildWatch, available: ciActivities, automatic: true)
+        suite.expect(ciSelection.current(available: ciActivities) == .agents,
+                     "CI updates leave the user's AI Agents choice in place")
+        ciSelection.reconcile(available: [])
+        ciSelection.select(.buildWatch, available: ciActivities, automatic: true)
+        suite.expect(ciSelection.current(available: ciActivities) == .buildWatch,
+                     "the next activity can choose automatically after the island clears")
         // Skipping a track leaves the timer alone on the island for a moment.
         selection.select(.music, available: [.timer, .agents, .music])
         selection.reconcile(available: [.timer, .agents])

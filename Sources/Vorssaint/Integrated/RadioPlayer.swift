@@ -16,7 +16,7 @@ enum RadioSpotifyPlayer {
     let uri = named ? args[2] : args[1]
     var before = try await scriptCall([])
     guard before.uri == expected else { throw RadioError("The track changed in Spotify.") }
-    if await SpotifyAccount.shared.connected {
+    if await SpotifyAccount.shared.readyForPlayback() {
       try await SpotifyAccount.shared.start(uri, replacing: expected)
     } else {
       try await localPlay(uri)

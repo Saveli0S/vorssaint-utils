@@ -31,6 +31,7 @@ trap 'exit 1' INT TERM HUP
 DEV=0
 INTEGRATED=0
 INSTALL=0
+MIGRATE_KEYCHAIN_SIGNING=0
 TEST=0
 TEST_ARGS=()
 for arg in "$@"; do
@@ -38,6 +39,7 @@ for arg in "$@"; do
         --dev)     DEV=1 ;;
         --integrated) INTEGRATED=1; DEV=1 ;;
         --install) INSTALL=1 ;;
+        --migrate-keychain-signing) MIGRATE_KEYCHAIN_SIGNING=1 ;;
         --test)    TEST=1 ;;
         --test-suite=*) TEST=1; TEST_ARGS+=("--suite=${arg#*=}") ;;
         --list-tests) TEST=1; TEST_ARGS+=(--list) ;;
@@ -74,6 +76,39 @@ NOW_PLAYING_ADAPTER="libVorssaintNowPlaying.dylib"
 TARGET="arm64-apple-macosx14.0"
 ENTITLEMENTS="Resources/Vorssaint.entitlements"
 LEGACY_IDENTITY="Vorssaint Utils Signing"
+APPLE_DEVELOPMENT_IDENTITY=""
+
+apple_development_authority() {
+    /usr/bin/codesign -dv --verbose=2 "$1" 2>&1 |
+        sed -n 's/^Authority=\(Apple Development:.*\)$/\1/p' | head -1 || true
+}
+
+apple_development_identity() {
+    /usr/bin/security find-identity -v -p codesigning |
+        awk -F '"' -v authority="$1" '
+            !found && $2 ~ /^Apple Development:/ && (authority == "" || authority == $2) {
+                split($1, identity, " ")
+                print identity[2]
+                found = 1
+            }'
+}
+
+if (( MIGRATE_KEYCHAIN_SIGNING && (! INTEGRATED || ! INSTALL || TEST) )) ||
+    { (( MIGRATE_KEYCHAIN_SIGNING )) && [[ "${ADHOC_ONLY:-0}" == 1 ]]; }; then
+    echo "✗ Use --migrate-keychain-signing with --integrated --install and Apple Development signing enabled." >&2
+    exit 1
+fi
+
+if (( INTEGRATED && ! TEST )) && [[ "${ADHOC_ONLY:-0}" != 1 ]]; then
+    installed_apple_authority="$(apple_development_authority "/Applications/$APP_NAME.app")"
+    if (( MIGRATE_KEYCHAIN_SIGNING )) || [[ -n "$installed_apple_authority" ]]; then
+        APPLE_DEVELOPMENT_IDENTITY="$(apple_development_identity "$installed_apple_authority")"
+        if [[ -z "$APPLE_DEVELOPMENT_IDENTITY" ]]; then
+            echo "✗ The Apple Development signing identity for Notch Desk is unavailable." >&2
+            exit 1
+        fi
+    fi
+fi
 
 developer_id_identity() {
     security find-identity -v -p codesigning 2>/dev/null \
@@ -108,7 +143,8 @@ legacy_identity_installed() {
 # up front instead of falling through to ad-hoc — setup-signing.sh is free,
 # offline and idempotent. Gating on the install rather than the variant keeps
 # this off CI, where neither ci.yml nor release.yml passes --install.
-if (( DEV || INSTALL )) && [[ "${ADHOC_ONLY:-0}" != 1 ]] && [[ -z "$(developer_id_identity)" ]] \
+if (( DEV || INSTALL )) && [[ "${ADHOC_ONLY:-0}" != 1 ]] && [[ -z "$APPLE_DEVELOPMENT_IDENTITY" ]] \
+    && [[ -z "$(developer_id_identity)" ]] \
     && ! legacy_identity_installed; then
     echo "▸ No signing identity installed; creating the stable local one…"
     if ! ./Tools/setup-signing.sh; then
@@ -164,9 +200,16 @@ finalize_installed_bundle_after_child() {
     local adapter="$bundle/Contents/Frameworks/$NOW_PLAYING_ADAPTER"
     local devid
     devid="$(developer_id_identity)"
+    if [[ -n "$APPLE_DEVELOPMENT_IDENTITY" ]]; then devid=""; fi
 
     echo "▸ Finalizing installed signature…"
     sleep 3
+    # The integrated child verified its signing identity before replacing the
+    # old app. A valid installed bundle already has that signature.
+    if (( INTEGRATED )) && /usr/bin/codesign --verify --deep --strict "$bundle" 2>/dev/null; then
+        echo "✓ Signature ready: $bundle"
+        return 0
+    fi
     if [[ -n "$devid" ]]; then
         [[ -f "$helper" ]] && codesign_with_timestamp_retry --force --strip-disallowed-xattrs \
             --options runtime --timestamp --identifier "$FAN_HELPER_ID" --sign "$devid" "$helper"
@@ -174,12 +217,12 @@ finalize_installed_bundle_after_child() {
             --options runtime --timestamp --identifier "$NOW_PLAYING_ADAPTER_ID" --sign "$devid" "$adapter"
         codesign_with_timestamp_retry --force --strip-disallowed-xattrs --options runtime --timestamp \
             --entitlements "$ENTITLEMENTS" --sign "$devid" "$bundle"
-    elif [[ "${ADHOC_ONLY:-0}" != 1 ]] && legacy_identity_installed; then
+    elif [[ -n "$APPLE_DEVELOPMENT_IDENTITY" ]] || { [[ "${ADHOC_ONLY:-0}" != 1 ]] && legacy_identity_installed; }; then
         [[ -f "$helper" ]] && /usr/bin/codesign --force --strip-disallowed-xattrs \
-            --identifier "$FAN_HELPER_ID" --sign "$LEGACY_IDENTITY" "$helper"
+            --identifier "$FAN_HELPER_ID" --sign "${APPLE_DEVELOPMENT_IDENTITY:-$LEGACY_IDENTITY}" "$helper"
         [[ -f "$adapter" ]] && /usr/bin/codesign --force --strip-disallowed-xattrs \
-            --identifier "$NOW_PLAYING_ADAPTER_ID" --sign "$LEGACY_IDENTITY" "$adapter"
-        /usr/bin/codesign --force --strip-disallowed-xattrs --sign "$LEGACY_IDENTITY" "$bundle"
+            --identifier "$NOW_PLAYING_ADAPTER_ID" --sign "${APPLE_DEVELOPMENT_IDENTITY:-$LEGACY_IDENTITY}" "$adapter"
+        /usr/bin/codesign --force --strip-disallowed-xattrs --sign "${APPLE_DEVELOPMENT_IDENTITY:-$LEGACY_IDENTITY}" "$bundle"
     else
         [[ -f "$helper" ]] && /usr/bin/codesign --force --strip-disallowed-xattrs \
             --identifier "$FAN_HELPER_ID" --sign - "$helper"
@@ -807,14 +850,14 @@ xattr -c -r "$STAGE" 2>/dev/null || true
 #      designated requirement across their local builds.
 #   3. Ad-hoc — fresh clone with no identity at all.
 DEVID="$(developer_id_identity)"
-if [[ "${ADHOC_ONLY:-0}" == 1 ]]; then DEVID=""; fi
+if [[ "${ADHOC_ONLY:-0}" == 1 || -n "$APPLE_DEVELOPMENT_IDENTITY" ]]; then DEVID=""; fi
 codesign_app() {
     local target="$1"
     if [[ -n "$DEVID" ]]; then
         codesign_with_timestamp_retry --force --strip-disallowed-xattrs --options runtime --timestamp \
             --entitlements "$ENTITLEMENTS" --sign "$DEVID" "$target"
-    elif [[ "${ADHOC_ONLY:-0}" != 1 ]] && legacy_identity_installed; then
-        codesign --force --strip-disallowed-xattrs --sign "$LEGACY_IDENTITY" "$target"
+    elif [[ -n "$APPLE_DEVELOPMENT_IDENTITY" ]] || { [[ "${ADHOC_ONLY:-0}" != 1 ]] && legacy_identity_installed; }; then
+        codesign --force --strip-disallowed-xattrs --sign "${APPLE_DEVELOPMENT_IDENTITY:-$LEGACY_IDENTITY}" "$target"
     else
         codesign --force --strip-disallowed-xattrs --sign - "$target"
     fi
@@ -825,9 +868,9 @@ codesign_fan_helper() {
     if [[ -n "$DEVID" ]]; then
         codesign_with_timestamp_retry --force --strip-disallowed-xattrs --options runtime --timestamp \
             --identifier "$FAN_HELPER_ID" --sign "$DEVID" "$target"
-    elif [[ "${ADHOC_ONLY:-0}" != 1 ]] && legacy_identity_installed; then
+    elif [[ -n "$APPLE_DEVELOPMENT_IDENTITY" ]] || { [[ "${ADHOC_ONLY:-0}" != 1 ]] && legacy_identity_installed; }; then
         codesign --force --strip-disallowed-xattrs --identifier "$FAN_HELPER_ID" \
-            --sign "$LEGACY_IDENTITY" "$target"
+            --sign "${APPLE_DEVELOPMENT_IDENTITY:-$LEGACY_IDENTITY}" "$target"
     else
         codesign --force --strip-disallowed-xattrs --identifier "$FAN_HELPER_ID" --sign - "$target"
     fi
@@ -838,9 +881,9 @@ codesign_now_playing_adapter() {
     if [[ -n "$DEVID" ]]; then
         codesign_with_timestamp_retry --force --strip-disallowed-xattrs --options runtime --timestamp \
             --identifier "$NOW_PLAYING_ADAPTER_ID" --sign "$DEVID" "$target"
-    elif [[ "${ADHOC_ONLY:-0}" != 1 ]] && legacy_identity_installed; then
+    elif [[ -n "$APPLE_DEVELOPMENT_IDENTITY" ]] || { [[ "${ADHOC_ONLY:-0}" != 1 ]] && legacy_identity_installed; }; then
         codesign --force --strip-disallowed-xattrs --identifier "$NOW_PLAYING_ADAPTER_ID" \
-            --sign "$LEGACY_IDENTITY" "$target"
+            --sign "${APPLE_DEVELOPMENT_IDENTITY:-$LEGACY_IDENTITY}" "$target"
     else
         codesign --force --strip-disallowed-xattrs --identifier "$NOW_PLAYING_ADAPTER_ID" --sign - "$target"
     fi
@@ -854,6 +897,8 @@ sign_bundle() {
 
     if [[ -n "$DEVID" ]]; then
         echo "  signing with Developer ID (hardened runtime): $DEVID"
+    elif [[ -n "$APPLE_DEVELOPMENT_IDENTITY" ]]; then
+        echo "  signing with Apple Development for Notch Desk"
     elif [[ "${ADHOC_ONLY:-0}" != 1 ]] && legacy_identity_installed; then
         echo "  signing with legacy self-signed identity: $LEGACY_IDENTITY"
     else
@@ -882,6 +927,36 @@ sign_installed_bundle() {
     local bundle="$1"
     wait_for_install_metadata "$bundle"
     sign_bundle "$bundle"
+}
+
+integrated_signing_requirement() {
+    local signature
+    signature="$(/usr/bin/codesign -d -r- --verbose=2 "$1" 2>&1)" || return 0
+    if [[ "$signature" != *$'\nSignature=adhoc'* ]]; then
+        print -r -- "$signature" | sed -n 's/^designated => //p'
+    fi
+}
+
+verify_integrated_install_identity() {
+    local installed="$1" candidate="$2" migration="${3:-0}" installed_requirement candidate_requirement
+    candidate_requirement="$(integrated_signing_requirement "$candidate")"
+    if [[ -z "$candidate_requirement" ]]; then
+        echo "✗ Notch Desk needs a stable signing identity for local installation. Run Tools/setup-signing.sh and rebuild." >&2
+        return 1
+    fi
+    [[ -d "$installed" ]] || return 0
+    installed_requirement="$(integrated_signing_requirement "$installed")"
+    if [[ -n "$installed_requirement" ]] && {
+        [[ "$installed_requirement" != "$candidate_requirement" ]] ||
+            ! /usr/bin/codesign --verify --strict -R="$installed_requirement" "$candidate" 2>/dev/null
+    }; then
+        if (( migration )) && [[ -n "$(apple_development_authority "$candidate")" ]]; then
+            echo "▸ Migrating Notch Desk to Apple Development signing…"
+            return 0
+        fi
+        echo "✗ Notch Desk's signing identity changed. Keep the installed app and rebuild with its signing identity to retain Keychain access." >&2
+        return 1
+    fi
 }
 
 sign_bundle "$STAGE"
@@ -961,6 +1036,10 @@ if (( !DEV || !INSTALL )); then
 fi
 
 if (( INSTALL )); then
+    INSTALL_DEST="/Applications/$APP_NAME.app"
+    if (( INTEGRATED )); then
+        verify_integrated_install_identity "$INSTALL_DEST" "$STAGE" "$MIGRATE_KEYCHAIN_SIGNING"
+    fi
     echo "▸ Installing into /Applications…"
     stop_process "$EXECUTABLE"
     # Only an official install replaces the pre-rename official apps. The
@@ -975,7 +1054,6 @@ if (( INSTALL )); then
             fi
         done
     fi
-    INSTALL_DEST="/Applications/$APP_NAME.app"
     rm -rf "$INSTALL_DEST"
     ditto --noextattr --noqtn "$STAGE" "$INSTALL_DEST"
     sign_installed_bundle "$INSTALL_DEST"

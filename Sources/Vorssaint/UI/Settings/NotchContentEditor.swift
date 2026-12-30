@@ -178,7 +178,7 @@ struct NotchPagePreview: View {
             }
         // The live area belongs to the island; the preview explains it instead.
         case .watch: NotchWatchView(size: size)
-        case .radioAfter, .devServers:
+        case .radioAfter, .devServers, .buildWatch:
             NotchEmptyView(symbol: module.symbol, message: module.title(l10n.language))
         }
     }
@@ -408,7 +408,7 @@ extension NotchModule {
         case .scratchpad: return .yellow
         case .agents: return Color(red: 0.85, green: 0.47, blue: 0.34)
         case .watch, .radioAfter: return .purple
-        case .devServers: return .green
+        case .devServers, .buildWatch: return .green
         }
     }
 

@@ -2,7 +2,7 @@ import Foundation
 
 enum IntegratedSmokeTest {
     @MainActor static func runAndExit() -> Never {
-        let pages: [NotchModule] = [.radioAfter, .devServers]
+        let pages: [NotchModule] = [.radioAfter, .devServers, .buildWatch]
         let modules = NotchSupport.modules()
         let registered = pages.allSatisfy { modules.contains($0) }
         let uniqueKeys = Set(NotchModule.allCases.map(\.shortcutKey)).count == NotchModule.allCases.count
@@ -31,7 +31,7 @@ enum IntegratedSmokeTest {
             exit(1)
         }
 
-        print("PASS: fork update channel, native Radio After and Dev Servers sections, bundled Python backend")
+        print("PASS: fork update channel, native Radio After, Dev Servers and Build Watch sections, bundled Python backend")
         exit(0)
     }
 }

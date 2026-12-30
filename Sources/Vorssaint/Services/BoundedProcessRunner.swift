@@ -89,17 +89,20 @@ enum BoundedProcessRunner {
                     timeout: TimeInterval,
                     maxOutputBytes: Int,
                     environment: [String: String]? = nil,
-                    cancellation: BoundedProcessCancellation? = nil) -> Result {
+                    cancellation: BoundedProcessCancellation? = nil,
+                    workingDirectory: URL? = nil,
+                    onOutput: (@Sendable (Data) -> Void)? = nil) -> Result {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
         process.environment = environment
+        process.currentDirectoryURL = workingDirectory
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
 
         defer { cancellation?.release(process) }
-        return collect(from: pipe, timeout: timeout, maxOutputBytes: maxOutputBytes) { finished in
+        return collect(from: pipe, timeout: timeout, maxOutputBytes: maxOutputBytes, onOutput: onOutput) { finished in
             // The child is watched through its termination handler. A blocking
             // `waitUntilExit()` has to be parked on a thread of its own, and the
             // timeout below makes `run` walk away from it while it still holds one
@@ -164,6 +167,7 @@ enum BoundedProcessRunner {
     private static func collect(from pipe: Pipe,
                                 timeout: TimeInterval,
                                 maxOutputBytes: Int,
+                                onOutput: (@Sendable (Data) -> Void)? = nil,
                                 launch: (DispatchSemaphore) throws -> BoundedChild) -> Result {
         let output = BoundedProcessOutput(limit: maxOutputBytes)
         let drained = DispatchSemaphore(value: 0)
@@ -176,6 +180,7 @@ enum BoundedProcessRunner {
                 // Keep draining after the retained prefix is full so the child
                 // can never block on a full pipe or turn output into memory use.
                 output.append(chunk)
+                onOutput?(chunk)
             }
         }
 
@@ -189,7 +194,7 @@ enum BoundedProcessRunner {
             return Result(status: -1, output: Data(), timedOut: false)
         }
 
-        var didFinish = finished.wait(timeout: .now() + max(0, timeout)) == .success
+        var didFinish = finished.wait(timeout: timeout == .infinity ? .distantFuture : .now() + max(0, timeout)) == .success
         let timedOut = !didFinish
         if timedOut {
             child.terminate()

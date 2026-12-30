@@ -46,6 +46,7 @@ struct RadioEntry: Codable, Identifiable {
   }
   @Published private(set) var radioActive = false
   @Published private(set) var entries: [RadioEntry]
+  @Published private(set) var bookmarks: [RadioBookmark]
   @Published var queueLabel = ""
   @Published private(set) var showCursor: RadioPick?
   private var journey = UUID()
@@ -81,6 +82,8 @@ struct RadioEntry: Codable, Identifiable {
     self.defaults = defaults
     self.continuous = defaults.object(forKey:"continuousRadio") as? Bool ?? true
     self.entries = (try? JSONDecoder().decode([RadioEntry].self, from: defaults.data(forKey:"radioHistory") ?? Data())) ?? []
+    self.bookmarks = defaults.data(forKey: "radioBookmarks")
+      .flatMap { try? JSONDecoder().decode([RadioBookmark].self, from: $0) } ?? []
     self.authorized = authorized
     self.device = device
     self.enqueue = enqueue
@@ -279,6 +282,58 @@ struct RadioEntry: Codable, Identifiable {
     }
   }
 
+  func saveBroadcastSpot() {
+    guard let pick = showCursor, pick.uri == current?.uri, let id = pick.episodeID else { return }
+    bookmarks.removeAll { $0.id == id }
+    bookmarks.insert(RadioBookmark(id: id, pick: pick, savedAt: Date()), at: 0)
+    persistBookmarks()
+    message = "Broadcast position saved."
+  }
+
+  func removeBookmark(_ bookmark: RadioBookmark) {
+    bookmarks.removeAll { $0.id == bookmark.id }
+    persistBookmarks()
+  }
+
+  private func persistBookmarks() {
+    if let data = try? JSONEncoder().encode(bookmarks) { defaults.set(data, forKey: "radioBookmarks") }
+  }
+
+  func resumeBroadcast(_ bookmark: RadioBookmark) async -> Bool {
+    if current == nil { await sync() }
+    guard current != nil else {
+      message = "Open Spotify and start a track to resume the broadcast."
+      return false
+    }
+    return await play(bookmark.pick, follow: true)
+  }
+
+  func playEpisode(_ episode: RadioEpisode) async -> Bool {
+    if current == nil { await sync() }
+    guard !busy, let old = current else {
+      message = "Open Spotify and start a track to play this broadcast."
+      return false
+    }
+    busy = true
+    transportRevision += 1
+    message = ""
+    defer { busy = false }
+    do {
+      let tracks = try await RadioArchive.wfmuPlaylist(episode.playlist, broadcast: episode.title)
+      for pick in tracks.prefix(12) {
+        do {
+          let uri = try await resolve(pick)
+          try await startPlayback(pick, uri: uri, from: old, followsShow: true)
+          return true
+        } catch is RadioCatalogNoMatch {
+          continue
+        }
+      }
+      message = "No Spotify match among the first 12 tracks. Open the station playlist for this episode."
+    } catch { message = error.localizedDescription }
+    return false
+  }
+
   func leaveBroadcast() {
     guard let current, !busy else { return }
     showCursor = nil
@@ -434,8 +489,8 @@ struct RadioEntry: Codable, Identifiable {
     advance(played, from: seed ?? previous, to: now, start: true, replacing: seed != nil, followsShow:followsShow)
   }
 
-  func play(_ pick: RadioPick, follow: Bool = false) async {
-    guard !busy, let old = current else { return }
+  @discardableResult func play(_ pick: RadioPick, follow: Bool = false) async -> Bool {
+    guard !busy, let old = current else { return false }
     transportRevision += 1
     busy = true
     message = ""
@@ -443,7 +498,8 @@ struct RadioEntry: Codable, Identifiable {
     do {
       let uri = try await resolve(pick)
       try await startPlayback(pick, uri: uri, from: old, followsShow:follow || showCursor != nil)
-    } catch { message = error.localizedDescription }
+      return true
+    } catch { message = error.localizedDescription; return false }
   }
 
   func next() async {
@@ -570,6 +626,8 @@ struct RadioView: View {
   @State private var client = ""
   @ObservedObject private var account = SpotifyAccount.shared
   @State private var showHistory = false
+  @State private var showLibrary = false
+  @ObservedObject private var subscriptions = RadioSubscriptions.shared
   private let tile = Color(white: 0.085)
   var body: some View {
       VStack(alignment: .leading, spacing: 10) {
@@ -578,11 +636,19 @@ struct RadioView: View {
           Spacer()
           icon("magnifyingglass", "Search the radio archive") {
             showHistory = false
+            showLibrary = false
             searching.toggle()
             model.settings = false
           }
-          icon("clock.arrow.circlepath", "Listening history") { showHistory.toggle(); model.settings = false }
-          icon("gearshape", "Settings") { model.settings.toggle(); showHistory = false }
+          icon("clock.arrow.circlepath", "Listening history") { showHistory.toggle(); showLibrary = false; model.settings = false }
+          icon("bookmark", subscriptions.unreadCount == 0 ? "Radio library" : "Radio library, \(subscriptions.unreadCount) new episodes") {
+            showLibrary.toggle(); showHistory = false; model.settings = false
+          }.overlay(alignment: .topTrailing) {
+            if subscriptions.unreadCount > 0 {
+              Circle().fill(.mint).frame(width: 6, height: 6).allowsHitTesting(false)
+            }
+          }
+          icon("gearshape", "Settings") { model.settings.toggle(); showHistory = false; showLibrary = false }
         }.frame(height: 28)
       if model.settings {
         ScrollView {
@@ -617,6 +683,8 @@ struct RadioView: View {
             if !account.status.isEmpty { Text(account.status).font(.caption) }
           }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(tile,in:RoundedRectangle(cornerRadius:14))
         }
+      } else if showLibrary {
+        RadioLibraryView(model: model) { showLibrary = false }
       } else if showHistory {
         Text("Listening journey").font(.headline)
         ScrollView {
@@ -704,6 +772,7 @@ struct RadioView: View {
           ).font(.headline).lineLimit(1)
           Spacer()
           if let show = model.showCursor {
+            icon("bookmark.fill", "Save spot") { model.saveBroadcastSpot() }.disabled(model.busy)
             Button("Leave broadcast") { model.leaveBroadcast() }.help(show.broadcast)
           } else if model.canFollowCurrentBroadcast {
             Button("Keep this show going") { model.followCurrentBroadcast() }
@@ -778,7 +847,7 @@ struct RadioView: View {
           }
         }
       }
-      if (model.settings || showHistory) && !model.message.isEmpty {
+      if (model.settings || showHistory || showLibrary) && !model.message.isEmpty {
         Text(model.message).font(.caption).foregroundStyle(.secondary).fixedSize(
           horizontal: false, vertical: true)
       }

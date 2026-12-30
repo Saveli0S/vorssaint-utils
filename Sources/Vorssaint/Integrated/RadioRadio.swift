@@ -19,6 +19,12 @@ struct RadioPick: Identifiable, Equatable, Codable {
   var recording: String? = nil
   var broadcastURL: URL? = nil
   var cursor: RadioBroadcastCursor? = nil
+  var wfmuRow: Int? = nil
+
+  var episodeID: String? {
+    if let cursor { return "kexp:\(cursor.show)" }
+    return wfmuBroadcastURL.map { "wfmu:" + $0.lastPathComponent }
+  }
 
   var canFollowBroadcast: Bool { cursor != nil || wfmuBroadcastURL != nil }
 
@@ -127,6 +133,17 @@ enum RadioArchive {
       }
     }
     guard let url = pick.wfmuBroadcastURL else { return [] }
+    let rows = try await wfmuPlaylist(url, broadcast: pick.broadcast)
+    guard let index = rows.firstIndex(where: { row in
+      if let wfmuRow = pick.wfmuRow { return row.wfmuRow == wfmuRow }
+      return row.id == pick.id
+    }) else {
+      throw RadioError("Could not find this track in the WFMU broadcast.")
+    }
+    return Array(rows.dropFirst(index + 1))
+  }
+
+  static func wfmuPlaylist(_ url: URL, broadcast: String) async throws -> [RadioPick] {
     var request = URLRequest(url:url)
     request.timeoutInterval = 12
     let (data,response) = try await URLSession.shared.data(for:request)
@@ -134,26 +151,24 @@ enum RadioArchive {
       throw RadioError("The WFMU archive didn’t respond.")
     }
     let page = String(decoding:data,as:UTF8.self)
-    let rows = wfmuTracks(in:page, broadcast:pick.broadcast, url:url)
-    guard let index = rows.firstIndex(where:{ $0.id == pick.id }) else {
-      throw RadioError("Could not find this track in the WFMU broadcast.")
-    }
-    return Array(rows.dropFirst(index + 1))
+    return wfmuTracks(in:page, broadcast:broadcast, url:url)
   }
 
   static func wfmuTracks(in page: String, broadcast: String, url: URL) -> [RadioPick] {
     // The hidden comment summaries truncate longer labels. Read the two visible
     // playlist cells instead, keeping each match within its row.
-    let pattern = #"<tr\b[^>]*\bid="drop_[0-9]+"[^>]*>\s*<td\b[^>]*\bcol_artist\b[^>]*>(?:(?!</td>).)*?<font\b[^>]*>([^<]*)</font>[^<]*</td>\s*<td\b[^>]*\bcol_song_title\b[^>]*>(?:(?!</td>).)*?<font\b[^>]*>([^<]*)</font>"#
+    let pattern = #"<tr\b[^>]*\bid="drop_([0-9]+)"[^>]*>\s*<td\b[^>]*\bcol_artist\b[^>]*>(?:(?!</td>).)*?<font\b[^>]*>([^<]*)</font>[^<]*</td>\s*<td\b[^>]*\bcol_song_title\b[^>]*>(?:(?!</td>).)*?<font\b[^>]*>([^<]*)</font>"#
     let expression = try! NSRegularExpression(pattern:pattern,options:.dotMatchesLineSeparators)
     return expression.matches(in:page,range:NSRange(page.startIndex...,in:page)).compactMap { match in
-      guard let artistRange = Range(match.range(at:1),in:page), let titleRange = Range(match.range(at:2),in:page) else { return nil }
+      guard let rowRange = Range(match.range(at:1),in:page),
+            let artistRange = Range(match.range(at:2),in:page),
+            let titleRange = Range(match.range(at:3),in:page) else { return nil }
       let title = cleanWFMUName(String(page[titleRange]))
       let artist = cleanWFMUName(String(page[artistRange]))
       guard !title.isEmpty, !artist.isEmpty else { return nil }
       let key = radioNormalized(artist) + "|" + radioNormalized(title)
       return RadioPick(artist:artist,title:title,broadcast:broadcast,
-                       uri:archiveShelf.first { $0.id == key }?.uri,broadcastURL:url)
+                       uri:archiveShelf.first { $0.id == key }?.uri,broadcastURL:url,wfmuRow:Int(page[rowRange]))
     }
   }
 
@@ -217,6 +232,10 @@ enum RadioArchive {
       }
     }
   }
+}
+
+struct RadioCatalogNoMatch: LocalizedError {
+  var errorDescription: String? { "No exact match. Use the search icon to choose a version in Spotify." }
 }
 
 struct SpotifySearchError: LocalizedError {
@@ -295,7 +314,7 @@ enum RadioCatalog {
           && $0.artists.contains { radioNormalized($0.name) == radioNormalized(p.artist) }
       })
     else {
-      throw RadioError("No exact match. Use the search icon to choose a version in Spotify.")
+      throw RadioCatalogNoMatch()
     }
     return hit.uri
   }
@@ -309,7 +328,7 @@ enum RadioCatalog {
     components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
     var request = URLRequest(url: components.url!, timeoutInterval: 12)
     let account = await SpotifyAccount.shared
-    let connected = await account.connected
+    let connected = await account.readyForPlayback()
     var accessToken = try await (connected ? account.token() : catalogToken())
     var canRetry = true
     while true {

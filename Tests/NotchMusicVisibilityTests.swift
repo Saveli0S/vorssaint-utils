@@ -94,6 +94,7 @@ enum NotchMusicVisibilityTests {
         var hasDownloadActivity = false
         var downloadName: String?
         var hasAgentActivity = false
+        var buildWatchCanDismiss = false
         var hasKeepAwakeActivity = false
         var awaitsTrackNotice = false
         var timerStripWing: CGFloat = 44
@@ -427,6 +428,10 @@ enum NotchMusicVisibilityTests {
         suite.expect(service.compactGeometry(for: .calendar, companion: .music).compactActivityWingWidth == 66
                      && service.compactGeometry(for: .calendar).compactActivityWingWidth == 72,
                      "an event beside music takes the wings its pair needs, and alone keeps room for its title")
+        let runningBuildWing = service.compactGeometry(for: .buildWatch).compactActivityWingWidth
+        service.buildWatchCanDismiss = true
+        suite.expect(service.compactGeometry(for: .buildWatch).compactActivityWingWidth > runningBuildWing,
+                     "a completed Jenkins build fits the clear button beside its status")
 
         // The music strip naming its song reaches further on its cover's side
         // only, and the camera keeps the gap between its sides.

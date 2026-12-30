@@ -569,11 +569,20 @@ final class NotchService: ObservableObject {
     }
 
     var compactActivity: NotchCompactActivity? {
+        #if VORSSAINT_INTEGRATED
+        if personalBuildPriority != nil, personalBuildPriority == watchedBuildURL, modules.contains(.buildWatch) {
+            return .buildWatch
+        }
+        #endif
         // A new song waiting for its notice is not drawn yet.
-        activitySelection.current(available: awaitsTrackNotice ? compactActivities.filter { $0 != .music } : compactActivities)
+        return activitySelection.current(available: awaitsTrackNotice ? compactActivities.filter { $0 != .music } : compactActivities)
     }
 
     private var pinnedServerActivity = false
+    private var watchedBuildURL: URL?
+    private var buildWatchCanDismiss = false
+    private var personalBuildPriority: URL?
+    private var lastPersonalBuildPresented: URL?
 
     var compactActivities: [NotchCompactActivity] {
         var activities = NotchSupport.compactActivities(timer: hasTimerActivity, watch: hasWatchActivity,
@@ -581,6 +590,7 @@ final class NotchService: ObservableObject {
             music: hasMusicActivity, keepAwake: hasKeepAwakeActivity)
         #if VORSSAINT_INTEGRATED
         if pinnedServerActivity && modules.contains(.devServers) { activities.insert(.devServer, at: 0) }
+        if watchedBuildURL != nil && modules.contains(.buildWatch) { activities.insert(.buildWatch, at: 0) }
         #endif
         return activities
     }
@@ -609,10 +619,15 @@ final class NotchService: ObservableObject {
     }
 
     func selectCompactActivity(_ activity: NotchCompactActivity) {
-        guard compactActivities.contains(activity) else { return }
+        preferCompactActivity(activity, automatic: false)
+    }
+
+    private func preferCompactActivity(_ activity: NotchCompactActivity, automatic: Bool) {
+        guard (!automatic || !activitySelection.userSelected), compactActivities.contains(activity) else { return }
         hoverWork?.cancel(); hoverWork = nil
         switchCompactSelection {
-            activitySelection.select(activity, available: compactActivities)
+            if !automatic { personalBuildPriority = nil }
+            activitySelection.select(activity, available: compactActivities, automatic: automatic)
         }
     }
 
@@ -637,6 +652,7 @@ final class NotchService: ObservableObject {
         guard companions.contains(combination.companion) else { return }
         hoverWork?.cancel(); hoverWork = nil
         switchCompactSelection {
+            personalBuildPriority = nil
             activitySelection.select(combination.primary, companion: combination.companion,
                                      available: compactActivities, companions: companions)
         }
@@ -702,6 +718,10 @@ final class NotchService: ObservableObject {
             let name = NotchDownloadService.shared.items.first { $0.active && !$0.completed }?.name
             return geometry.compactDownloadGeometry(wing: NotchDownloadSupport.compactWing(for: name, in: geometry))
         case .devServer: return geometry.compactAgentGeometry(wing: 88)
+        case .buildWatch:
+            return buildWatchCanDismiss
+                ? geometry.compactWatchGeometry(wing: 102 + NotchLayout.buildWatchDismissWidth)
+                : geometry.compactAgentGeometry(wing: 102)
         case .agents: return geometry.compactAgentGeometry(wing: agentStripWing(in: geometry))
         case .watch: return geometry.compactWatchGeometry(wing: watchStripWing(in: geometry))
         case .calendar:
@@ -1122,6 +1142,10 @@ final class NotchService: ObservableObject {
                                           geometry: geometry, calendarLeadTime: NotchCalendarService.shared.countdownLeadTime)
         case .devServer:
             return layout.watchSurface(reading: "Port busy", thumbnail: false, geometry: geometry)
+        case .buildWatch:
+            let accessoryWidth = buildWatchCanDismiss ? NotchLayout.buildWatchDismissWidth : 0
+            return layout.watchSurface(reading: "Running · 00:00:00", thumbnail: false,
+                                       geometry: geometry, accessoryWidth: accessoryWidth)
         case .watch:
             let watch = NotchWatchService.shared
             return layout.watchSurface(reading: watch.headline, thumbnail: watch.showsThumbnail, geometry: geometry)
@@ -1182,9 +1206,18 @@ final class NotchService: ObservableObject {
             installObservers()
             if AppInfo.usesForkUpdateFeed {
                 Task { @MainActor [weak self] in
-                    ServerModel.shared.monitorPin()
                     self?.refreshPinnedServerActivity()
+                    self?.refreshBuildWatchActivity()
                 }
+            }
+        }
+        if AppInfo.usesForkUpdateFeed {
+            Task { @MainActor [weak self] in
+                let modules = NotchSupport.modules()
+                ServerModel.shared.monitor(enabled: self?.running == true && modules.contains(.devServers))
+                BuildWatchModel.shared.receiveAgentRun()
+                BuildWatchModel.shared.monitor(enabled: self?.running == true && modules.contains(.buildWatch))
+                RadioSubscriptions.shared.monitor(enabled: self?.running == true && modules.contains(.radioAfter))
             }
         }
         syncShortcut()
@@ -1299,6 +1332,14 @@ final class NotchService: ObservableObject {
     }
 
     func stop(restoreCapture: Bool = true) {
+        if AppInfo.usesForkUpdateFeed {
+            Task { @MainActor [weak self] in
+                guard self?.running != true else { return }
+                ServerModel.shared.monitor(enabled: false)
+                BuildWatchModel.shared.monitor(enabled: false)
+                RadioSubscriptions.shared.monitor(enabled: false)
+            }
+        }
         preferenceSyncWork?.cancel(); preferenceSyncWork = nil
         hotkey.unregister()
         if shortcutRegistrationFailed { shortcutRegistrationFailed = false }
@@ -3805,11 +3846,29 @@ final class NotchService: ObservableObject {
     }
 
     @MainActor private func refreshPinnedServerActivity() {
-        let pinned = ServerModel.shared.pin != nil
+        let pinned = ServerModel.shared.compactTarget != nil
         let newlyPinned = pinned && !pinnedServerActivity
         pinnedServerActivity = pinned
-        if newlyPinned && compactActivities.contains(.devServer) {
-            selectCompactActivity(.devServer)
+        if newlyPinned && !activitySelection.userSelected && compactActivities.contains(.devServer) {
+            preferCompactActivity(.devServer, automatic: true)
+        } else {
+            objectWillChange.send()
+            refreshPresentation()
+        }
+    }
+
+    @MainActor private func refreshBuildWatchActivity() {
+        let model = BuildWatchModel.shared
+        let url = model.compactActivityURL
+        let changed = url != watchedBuildURL
+        watchedBuildURL = url
+        buildWatchCanDismiss = model.dismissibleJenkinsRun != nil
+        if personalBuildPriority != url { personalBuildPriority = nil }
+        if let discovered = model.newestPersonalRun, discovered == url, discovered != lastPersonalBuildPresented {
+            lastPersonalBuildPresented = discovered
+            switchCompactSelection { personalBuildPriority = discovered }
+        } else if changed && !activitySelection.userSelected && compactActivities.contains(.buildWatch) {
+            preferCompactActivity(.buildWatch, automatic: true)
         } else {
             objectWillChange.send()
             refreshPresentation()
@@ -3818,6 +3877,12 @@ final class NotchService: ObservableObject {
 
     private func installObservers() {
         if AppInfo.usesForkUpdateFeed {
+            observe(DistributedNotificationCenter.default(), AgentBuildInbox.updated) {
+                Task { @MainActor in BuildWatchModel.shared.receiveAgentRun() }
+            }
+            observe(.default, BuildWatchModel.activityChanged) { [weak self] in
+                Task { @MainActor in self?.refreshBuildWatchActivity() }
+            }
             observe(.default, ServerModel.activityChanged) { [weak self] in
                 Task { @MainActor in self?.refreshPinnedServerActivity() }
             }

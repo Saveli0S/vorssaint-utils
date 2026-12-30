@@ -429,7 +429,7 @@ private struct NotchCapsuleCompanionMark: View {
                     NotchCapsuleCalendarStrip.clockMark(countdown, now: context.date)
                 }
             }
-        case .timer, .keepAwake, .watch, .devServer:
+        case .timer, .keepAwake, .watch, .devServer, .buildWatch:
             EmptyView()
         }
     }
