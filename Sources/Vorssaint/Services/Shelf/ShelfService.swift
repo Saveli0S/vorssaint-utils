@@ -1442,7 +1442,7 @@ final class ShelfService: ObservableObject {
     /// Only toolbar actions consume path URLs for the current selection.
     func resolveActionFiles(_ presentation: ShelfActionPresentation, from origin: ShelfActionOrigin,
                             completion: @escaping ([URL]) -> Void) {
-        guard presentation == .shareSheet || presentation == .mediaTools else { return }
+        guard presentation == .shareSheet || presentation == .mediaTools || presentation == .dropActions else { return }
         let leaves = dragItems(for: selectionOrEverything)
         let request = ShelfActionRequest(presentation: presentation, leaves: Self.actionLeaves(leaves), origin: origin)
         guard pendingFileActions.begin(request) else { return }
@@ -1525,6 +1525,11 @@ final class ShelfService: ObservableObject {
     /// and stay disabled while the shelf holds only text and links.
     var hasFilesForActions: Bool {
         selectionOrEverything.contains(where: \.holdsFile)
+    }
+
+    var singleFileForDropActions: ShelfFileResolution.Candidate? {
+        let files = Self.resolutionCandidates(dragItems(for: selectionOrEverything))
+        return files.count == 1 ? files.first : nil
     }
 
     private var selectionOrEverything: [Item] {

@@ -205,8 +205,14 @@ struct NotchFilesView: View {
     private var shelfActions: some View {
         HStack(spacing: 6) {
             if AppInfo.usesForkUpdateFeed {
-                let inputs = shelf.fileURLsForActions()
-                DropActionsMenu(input: inputs.count == 1 ? inputs.first : nil)
+                let file = shelf.singleFileForDropActions
+                DropActionsMenu(input: file?.url) { action in
+                    guard let file, file == shelf.singleFileForDropActions, let origin = shareAnchor.origin else { return }
+                    shelf.resolveActionFiles(.dropActions, from: origin) { urls in
+                        guard file == shelf.singleFileForDropActions, urls.count == 1, let url = urls.first else { return }
+                        action(url)
+                    }
+                }
             }
             if AppFeature.mediaTools.isAvailable {
                 NotchIconButton(symbol: "wand.and.stars", title: l10n.s.mediaName) {

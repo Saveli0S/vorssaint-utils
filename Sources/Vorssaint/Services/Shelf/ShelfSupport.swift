@@ -767,6 +767,7 @@ enum ShelfActionPresentation: Hashable {
     case contextMenu
     case shareSheet
     case mediaTools
+    case dropActions
 }
 
 /// One leaf an action will act on: its tile identity and, for a file, the path

@@ -13,8 +13,8 @@ enum DropRecipe: String, CaseIterable, Identifiable {
     case compressPDF = "Compress PDF", resizeImage = "Resize Image", copyText = "Copy Text"
     var id: Self { self }
 
-    func accepts(_ url: URL) -> Bool {
-        guard url.isFileURL, (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+    func supportsFileType(_ url: URL) -> Bool {
+        guard url.isFileURL,
               let type = UTType(filenameExtension: url.pathExtension) else { return false }
         return type.conforms(to: self == .compressPDF ? .pdf : .image)
     }
@@ -25,7 +25,8 @@ enum DropRecipe: String, CaseIterable, Identifiable {
     }
 
     func run(_ url: URL) throws -> Result {
-        guard accepts(url) else { throw RadioError("Choose a supported file on the shelf.") }
+        guard supportsFileType(url), (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        else { throw RadioError("Choose a supported file on the shelf.") }
         let name = url.deletingPathExtension().lastPathComponent
         switch self {
         case .compressPDF:
@@ -179,15 +180,20 @@ enum DropShortcut {
 struct DropActionsMenu: View {
     @ObservedObject var actions = DropActions.shared
     let input: URL?
+    let resolveInput: (@escaping (URL) -> Void) -> Void
 
     var body: some View {
         Menu {
             if let input {
-                ForEach(DropRecipe.allCases.filter { $0.accepts(input) }) { recipe in
-                    Button(recipe.rawValue) { Task { await actions.run(recipe, on: input) } }
+                ForEach(DropRecipe.allCases.filter { $0.supportsFileType(input) }) { recipe in
+                    Button(recipe.rawValue) {
+                        resolveInput { url in Task { await actions.run(recipe, on: url) } }
+                    }
                 }
                 if !actions.preferredShortcut.isEmpty {
-                    Button("Run " + actions.preferredShortcut) { Task { await actions.runShortcut(on: input) } }
+                    Button("Run " + actions.preferredShortcut) {
+                        resolveInput { url in Task { await actions.runShortcut(on: url) } }
+                    }
                 }
             } else {
                 Text("Select one file.")
